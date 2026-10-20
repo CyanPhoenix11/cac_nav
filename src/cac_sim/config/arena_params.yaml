@@ -24,7 +24,12 @@
       obstacle_zone:     [-2.7,  2.0]
       excavation_zone:   [ 2.0,  3.5]
       construction_zone: [ 3.5,  4.5]
-      berm_target: [4.0, 0.0]   # [x, y] centre of the berm/dump target (marker r=0.4 m)
+      # Berm target: a 1.25 x 0.9 m rectangle per the rulebook's reference diagram
+      # (image only, "for reference"). ITS PLACEMENT IS ASSUMED: the organizers have not
+      # given coordinates or orientation. Axis-aligned here, long side along Y, centred
+      # in the construction zone. Change both lines when the real placement is known.
+      berm_target: [4.0, 0.0]        # [x, y] centre (ASSUMED)
+      berm_target_size: [0.9, 1.25]  # [x extent, y extent] (ASSUMED orientation)
 
     robot:
       # Footprint rectangle relative to base_footprint (x forward), i.e. the
@@ -47,7 +52,7 @@
       spin_margin: 0.10
       # Sum of every <inertial> mass in urdf/ (test_consistency checks it); the
       # rulebook limit is 80 kg. Used for the BCP-mass estimate in the run summary.
-      mass_kg: 50.55
+      mass_kg: 51.75
 
     obstacles:
       num_boulders: 3          # rulebook: "at least three"
@@ -94,20 +99,18 @@
       #  - excavation_approach: the dig pose puts the bucket lip 0.93-1.08 m
       #    ahead of base_footprint -> sand is taken at x = 3.28-3.43, inside the
       #    excavation zone (sand may only come from there).
-      #  - construction_approach: stowed front edge 0.46 m into the construction
-      #    zone, 0.54 m from the east wall (0.37 m with the 0.06 m padding, outside the
-      #    0.11 m keep-out band); the pour lands 0.91 m ahead -> x = 4.21, on the berm
-      #    target (r = 0.4 m). Nav2 stops ~0.19 m short (goal tolerance 0.20 m): front
-      #    ~0.27 m across x = 3.5, pour at x ~ 4.02. At 3.15 the believed crossing was
-      #    only 0.11-0.14 m in all 303 E3/E4 arrivals while the x error reached 0.14 m:
-      #    24 arrivals were < 5 cm across by ground truth and one was 0.3 cm short (seed 9,
-      #    E4). At x = 3.05 the front was claimed 2 cm across while ground truth was 11 cm
-      #    short (seed 10, r4_3). The old goal (berm centre, x = 4.0) put the footprint
-      #    through the wall. The seeded layouts do not change (reachability re-checked).
+      #  - construction_approach: the DISCHARGE pose. The rover faces west (away from
+      #    the target) so its rear gate is over the berm target: the gate drop point is
+      #    0.50 m behind base_footprint (urdf gate hinge x = -0.45 + 5 cm fall), i.e. at
+      #    x = 4.00, the target centre. Rear corners at x = 3.97 (0.47 m into the
+      #    construction zone, 0.53 m from the east wall). From the excavation pose the
+      #    rover turns in place and backs straight up 1.15 m (costmap-checked); Nav2 is
+      #    the fallback. POSITION_FOR_DISCHARGE then requires the measured drop point to
+      #    be >= mission.discharge_margin inside the target before the gate opens.
       #  - return_approach: start-zone centre, facing west so the camera sees the
       #    start-zone markers again.
       excavation_approach:   [2.35, 0.0, 0.0]
-      construction_approach: [3.30, 0.0, 0.0]
+      construction_approach: [3.50, 0.0, 3.14159265]
       return_approach:       [-3.55, 0.0, 3.14159265]
       # Arrival is accepted only when the localized pose is within these of the
       # goal AND the zone condition for that leg holds.
@@ -141,6 +144,18 @@
       # excavation goal (mission_logic.reverse_distance), costmap-checked.
       reverse_speed: 0.10
       reverse_timeout_sec: 20.0
+      reverse_max_dist: 1.5    # longest straight back-up/forward drive offered between goals
+      # Scoops per trip: after a transfer, dig again while the container has room, fewer
+      # than scoops_per_trip scoops are on board, and the time budget still allows the
+      # remaining cycles needed for two full cycles (mission_logic.another_scoop).
+      scoops_per_trip: 2
+      scoop_estimate_sec: 60.0         # one dig + transfer + stow, until one is measured
+      # POSITION_FOR_DISCHARGE: the measured gate drop point must be this far inside the
+      # target before the gate opens; one straight correction drive, then one re-stage.
+      discharge_margin: 0.10
+      discharge_drop_offset: 0.05      # sand lands this far behind the gate hinge line
+      position_timeout_sec: 20.0
+      discharge_correction_max: 0.5    # longest straight correction drive (costmap-checked)
       max_dig_attempts: 2      # dig passes per cycle before the cycle is failed
       # Dead-reckoning budget: no new cycle if the drift added by the cycles,
       # 0.0136 m/rad x |rotation since the first excavation arrival|, would exceed
@@ -160,21 +175,30 @@
       scan_timeout_sec: 30.0
 
     # Sand accounting (cac_sim/material_model.py). SIMULATED ESTIMATES: Gazebo's
-    # sand is rigid and does not move; these parameters turn arm actions into
-    # volumes. Assumptions are marked; bucket size comes from urdf/arm.xacro.
+    # sand is rigid and does not move, and the gate and plate move none; these
+    # parameters turn MEASURED arm/gate/plate states into volumes. Assumptions marked.
     material:
-      bucket_capacity_l: 1.183     # 0.13 x 0.14 x 0.065 m bucket interior (struck)
-      fill_factor: 0.8             # ASSUMPTION: fraction filled by one pass
+      # ASSUMPTION (design estimate): sand one pass puts in the bucket. The bucket holds
+      # at most 0.613 L at its best angle and 0.473 L at the curl pose (arm_geometry,
+      # 30 deg repose); 0.35 L gave 0 spills in randomized +-0.03 rad tracking-error
+      # trials of the transfer path (docs). The old model credited 0.946 L.
+      scoop_fill_l: 0.35
+      # usable container volume: (plate home face 0.215 - gate 0.44) x 0.42 x 0.10 m
+      container_capacity_l: 27.5
       bulk_density_kg_m3: 1500.0   # ASSUMPTION: loose dry sand
-      max_cut_height: 0.05         # lip within 5 cm of the surface at the dig pose
+      max_cut_height: 0.05         # lip within 5 cm of the surface at the cut pose
       dig_cell: 0.25               # dig sites: square cells of the excavation zone
       max_dig_depth: 0.15          # ASSUMPTION: usable depth per site (half the 30 cm bed)
-      # arm sequence indices (0-based, arm_params.yaml): the lip is located at the
-      # cut pose and the scoop is credited when the curl pose is reached; the
-      # dump is credited when the pour pose is reached.
-      cut_pose_index: 1
-      curl_pose_index: 2
-      pour_pose_index: 1
+      repose_deg: 30.0             # ASSUMPTION: angle of repose in the bucket retention model
+      # VERIFY_BUCKET_PAYLOAD: at least this much in the bucket, and the bucket must hold
+      # its contents at the measured pose
+      min_payload_l: 0.10
+      # VERIFY_TRANSFER: the transfer is complete when at most this fraction of the load
+      # is still in the bucket at the pour pose
+      transfer_residue_max: 0.05
+      discharge_efficiency: 0.97   # ASSUMPTION: fraction a full plate stroke pushes out
+      discharge_onset: 0.15        # ASSUMPTION: sand leaves in the last 0.15 m of stroke
+      pusher_stroke: 0.65          # = urdf pusher_stroke
 
     localization:
       # Width of the band inside each wall whose LiDAR returns are discarded

@@ -28,28 +28,33 @@
     </gazebo>
   </xacro:macro>
 
-  <!-- Position control for one arm joint: a PID on joint effort tracking the
-       angle published on /arm/<joint>/cmd (gz.msgs.Double, bridged from
-       std_msgs/Float64). Holds the stowed pose (0) from spawn. -->
-  <xacro:macro name="arm_joint_controller" params="joint p i d">
+  <!-- Position control for one joint: a PID on joint effort (force for the prismatic
+       push plate) tracking the position published on /<group>/<joint>/cmd
+       (gz.msgs.Double, bridged from std_msgs/Float64). Holds 0 (stowed / closed /
+       home) from spawn. -->
+  <xacro:macro name="position_controller" params="joint group p i d effort i_lim">
     <gazebo>
       <plugin filename="gz-sim-joint-position-controller-system" name="gz::sim::systems::JointPositionController">
         <joint_name>${joint}</joint_name>
-        <topic>/arm/${joint}/cmd</topic>
+        <topic>/${group}/${joint}/cmd</topic>
         <p_gain>${p}</p_gain>
         <i_gain>${i}</i_gain>
         <d_gain>${d}</d_gain>
-        <i_max>30</i_max>
-        <i_min>-30</i_min>
-        <cmd_max>${arm_effort}</cmd_max>
-        <cmd_min>${-arm_effort}</cmd_min>
+        <i_max>${i_lim}</i_max>
+        <i_min>${-i_lim}</i_min>
+        <cmd_max>${effort}</cmd_max>
+        <cmd_min>${-effort}</cmd_min>
         <initial_position>0.0</initial_position>
       </plugin>
     </gazebo>
   </xacro:macro>
 
+  <xacro:macro name="arm_joint_controller" params="joint p i d">
+    <xacro:position_controller joint="${joint}" group="arm" p="${p}" i="${i}" d="${d}" effort="${arm_effort}" i_lim="30"/>
+  </xacro:macro>
+
   <!-- Publishes every joint's state on /joint_states (bridged to ROS for
-       robot_state_publisher): wheels, rockers and arm joints. -->
+       robot_state_publisher): wheels, rockers, arm, gate and push plate. -->
   <xacro:macro name="joint_state_publisher">
     <gazebo>
       <plugin filename="gz-sim-joint-state-publisher-system" name="gz::sim::systems::JointStatePublisher">

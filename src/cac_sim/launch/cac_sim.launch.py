@@ -11,7 +11,9 @@ the start-zone ArUco markers. Everything is written to the run directory
 (<tmp>/cac_sim_runs/seed_<seed>/) and the layout is printed.
 
 The spawn pose goes ONLY to Gazebo (`create`) and the layout generator -- never
-to the autonomy stack, which localizes itself from the markers.
+to the autonomy stack, which localizes itself from the markers. The obstacle
+ground-truth publisher (obstacle_spawner, RViz/evaluation only) starts only with
+eval:=true, so a production graph contains no oracle (test/test_eval_isolation.py).
 """
 import os
 import tempfile
@@ -44,6 +46,7 @@ def launch_setup(context, *args, **kwargs):
     headless = _bool(context, 'headless')
     egl = _bool(context, 'egl')
     material_visual = _bool(context, 'material_visual')
+    evaluation = _bool(context, 'eval')
     world_file = LaunchConfiguration('world').perform(context)
     run_dir = LaunchConfiguration('run_dir').perform(context) or os.path.join(
         tempfile.gettempdir(), 'cac_sim_runs', f'seed_{seed}')
@@ -92,6 +95,7 @@ def launch_setup(context, *args, **kwargs):
     )
     ground_truth = Node(
         package='cac_sim', executable='obstacle_spawner', output='screen',
+        condition=IfCondition(str(evaluation)),
         parameters=[{'random_seed': seed, 'randomize': randomize, 'arena_params_file': arena_yaml,
                      'use_sim_time': True}],
     )
@@ -174,6 +178,9 @@ def generate_launch_description():
                               description='Show the SIMULATED sand accounting in Gazebo (visual-only pile/dig marks)'),
         DeclareLaunchArgument('run_dir', default_value='',
                               description='Where generated world/meshes/params go (default <tmp>/cac_sim_runs/seed_N)'),
+        DeclareLaunchArgument('eval', default_value='false',
+                              description='true: also publish obstacle ground truth (/arena/ground_truth_obstacles) '
+                                          'for RViz/evaluation; never consumed by the autonomy stack'),
         DeclareLaunchArgument('localhost_only', default_value='true',
                               description='Keep gz-transport and ROS 2 discovery on 127.0.0.1'),
         OpaqueFunction(function=_localhost_env),

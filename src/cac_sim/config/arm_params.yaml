@@ -1,34 +1,77 @@
-# Excavator-arm joint poses used by mission_state_machine, in the order of
-# arm.joints (radians; joint zero = stowed, positive = nose-down). Values come
-# from forward kinematics of urdf/arm.xacro; the bucket lip is the point
-# (0.14, 0, -0.035) of bucket_link:
-#   carry  [0.30, -1.00, 2.10]: lip 1.02 m ahead, 0.43 m up, open side up
-#   dig    [0.85, -1.25, 3.10]: lip 0.94 m ahead, 1.7 cm above the sand
-#   scoop  [0.85, -1.25, 2.80]: curl in, lip 0.97 m ahead, 5 cm up
-#   pour   [0.30, -1.35, 0.90]: bucket inverted, lip 0.91 m ahead, 0.58 m up
-# test/test_arm_sweep.py checks every pose and the joint-space path between
-# them against the chassis, bin, electronics box, wheels, sensors and ground.
-# The mission drives the arm only when all arm.joints are on /joint_states.
-# The motions are kinematic: no sand is simulated (payload_manager.py).
+# Excavator-arm and container-mechanism motions used by mission_state_machine, in the
+# order of arm.joints (radians; joint zero = stowed, positive = nose-down). Frame for the
+# positions quoted below: base_footprint (x forward, z up), metres. Bucket lip =
+# point (0.14, 0, -0.035) of bucket_link; "hinge" = bucket_link origin.
+#   stow      [0, 0, 0]                    lip (0.58, 0.52); holds nothing (opening down)
+#   approach  [0.30, -1.00, 2.10]          lip (1.02, 0.43); holds 0.567 L
+#   cut       [0.85, -1.25, 3.10]          lip (0.94, 0.017): 1.7 cm above the sand
+#   curl      [0.85, -1.25, 2.65]          lip (0.98, 0.07); holds 0.473 L
+#   transfer  W1..W4: level-carry lift over the top (bucket kept at about the carry
+#             attitude while the boom swings back past vertical); W4 hinge (0.14, 1.06)
+#   pour      [-1.414, -1.864, 3.14]       bucket rolled over the container; keeps nothing (at
+#             3.34 it kept 0.021 L = 6 % of the scoop; the residue appears above ~3.3, so
+#             3.14 leaves 0.15 rad for tracking error); everything falls over x 0.03..0.11 m,
+#             |y| <= 0.07 m, from z >= 1.04 m, into the container
+# "holds" = cac_sim/arm_geometry.BucketRetention (static geometry, 30 deg repose).
+# test/test_arm_sweep.py checks every pose and the linear joint-space path between them
+# (0.01 rad / 1 cm) against every rover part (1 cm clearance), the ground (the bucket may
+# cut 3 cm into the sand between cut and curl only), the joint limits, and payload
+# retention at material.scoop_fill_l while loaded.
 /**:
   ros__parameters:
     arm:
       joints: [boom_joint, stick_joint, bucket_joint]
       stow: [0.0, 0.0, 0.0]
-      # raise/extend -> lower -> scoop -> lift -> stow (carry). Going through the
-      # raised pose first keeps the bucket from sweeping through the sand.
+      # EXCAVATE (from stow): approach -> cut -> curl. The scoop is booked at the curl pose.
       dig_sequence: [0.30, -1.00, 2.10,
                      0.85, -1.25, 3.10,
-                     0.85, -1.25, 2.80,
-                     0.30, -1.00, 2.10,
-                     0.0, 0.0, 0.0]
-      # extend -> pour -> re-curl -> stow
-      dump_sequence: [0.30, -1.00, 2.10,
-                      0.30, -1.35, 0.90,
+                     0.85, -1.25, 2.65]
+      # VERIFY_BUCKET_PAYLOAD (from curl): lift the loaded bucket clear of the sand.
+      verify_sequence: [0.30, -1.00, 2.10]
+      # MOVE_TO_TRANSFER (from approach): W1..W4, loaded.
+      transfer_sequence: [-0.406, -0.343, 2.149,
+                          -1.433, -0.319, 3.152,
+                          -1.450, -1.278, 4.129,
+                          -1.414, -1.864, 4.648]
+      # RELEASE_TO_CONTAINER (from W4): roll the bucket over, hold pour_hold_sec.
+      pour_sequence: [-1.414, -1.864, 3.14]
+      # STOW_ARM (from pour): the transfer path backwards, then stow.
+      stow_sequence: [-1.414, -1.864, 4.648,
+                      -1.450, -1.278, 4.129,
+                      -1.433, -0.319, 3.152,
+                      -0.406, -0.343, 2.149,
                       0.30, -1.00, 2.10,
                       0.0, 0.0, 0.0]
-      # bucket lip ahead of base_footprint at the dig pose (FK above); the mission
+      # bucket lip ahead of base_footprint at the cut pose (FK above); the mission
       # nudges the rover before digging if this would land outside the excavation zone
       dig_lip_forward: 0.94
-      pose_tolerance: 0.10
+      # Coordinated motion: the mission streams joint setpoints interpolated IN STEP
+      # (every joint arrives at the next waypoint together, the path the checks verify)
+      # at stream_rate_hz, the furthest-moving joint at stream_speed. The stream waits
+      # while any joint lags its setpoint by more than tracking_tolerance and aborts past
+      # tracking_abort; a waypoint counts as reached within pose_tolerance.
+      stream_rate_hz: 20.0
+      stream_speed: 0.5
+      tracking_tolerance: 0.03
+      tracking_abort: 0.12
+      pose_tolerance: 0.03
+      # per-motion time limit = planned stream time x 2 + pose_timeout_sec
       pose_timeout_sec: 10.0
+      pour_hold_sec: 1.5
+      # runtime geometry monitor (measured joints -> arm_geometry contacts): the arm is
+      # halted and the mission aborted if any non-adjacent parts come closer than this
+      monitor_clearance: 0.005
+    container:
+      # rear gate (rad) and push plate (m), urdf/chassis.xacro; commands on
+      # /container/<joint>/cmd. Completion is MEASURED on /joint_states.
+      gate_open: 1.40
+      gate_open_min: 1.20         # measured angle that counts as open
+      gate_closed_max: 0.05       # measured angle that counts as closed
+      gate_timeout_sec: 8.0
+      pusher_stroke: 0.65
+      pusher_speed: 0.08          # m/s, streamed setpoint
+      pusher_tolerance: 0.01
+      pusher_dwell_sec: 1.0       # held at full stroke so the measured travel settles
+      pusher_lag_max: 0.05        # setpoint - measured beyond this = stalled (stream waits)
+      pusher_stall_sec: 5.0       # no progress this long while lagging = stall
+      pusher_timeout_sec: 25.0

@@ -7,8 +7,11 @@ asks this module every question whose answer decides a state transition:
   - which goal to try next on this leg?     -> candidate_goals()
   - how to get off a lethal cell?          -> escape_motion()
   - start another excavate/dump cycle?      -> another_cycle()
-  - back up to the dig site between cycles? -> reverse_distance() + straight_drive_safe()
+  - dig once more before driving off?       -> another_scoop()
+  - drive straight between goals?           -> reverse_distance() / forward_distance() + straight_drive_safe()
   - will the bucket dig inside the zone?    -> dig_correction()
+  - where does the rear gate drop sand?     -> gate_drop_point()
+  - is the drop point on the berm target?   -> discharge_correction()
   - time to stop and look sideways?         -> scan_due()
 """
 import math
@@ -308,6 +311,67 @@ def reverse_distance(pose: tuple, goal: tuple, max_lateral: float = 0.25, max_ya
     if abs(angle_diff(goal[2], pose[2])) > max_yaw:
         return None
     return along
+
+
+def forward_distance(pose: tuple, goal: tuple, max_lateral: float = 0.25, max_dist: float = 1.5):
+    """Metres to drive straight ahead from pose to goal's position, or None.
+
+    After a discharge the rover faces away from the berm with the excavation goal straight
+    ahead (opposite heading): drive there, then the leg's final turn in place sets the
+    heading -- instead of the lattice planner's loop through unseen ground."""
+    c, s = math.cos(pose[2]), math.sin(pose[2])
+    dx, dy = goal[0] - pose[0], goal[1] - pose[1]
+    along, lateral = c * dx + s * dy, -s * dx + c * dy
+    if along <= 0.05 or along > max_dist or abs(lateral) > max_lateral:
+        return None
+    return along
+
+
+def another_scoop(scoops_on_board: int, scoops_per_trip: int, container_room_m3: float, scoop_m3: float,
+                  cycles_done: int, mission_elapsed: float, budget: float, scoop_estimate: float,
+                  cycle_estimate: float, return_reserve: float, min_cycles: int = 2):
+    """(bool, reason): dig again before driving to the construction zone?
+
+    Only while fewer than scoops_per_trip scoops are on board, the container has room for
+    a full scoop, and one more scoop still leaves time for the cycles needed to reach
+    min_cycles full cycles (rulebook Full Autonomy: >= 2 cycles for the full points) plus
+    the return reserve."""
+    if scoops_on_board >= scoops_per_trip:
+        return False, f'{scoops_on_board}/{scoops_per_trip} scoops on board'
+    if container_room_m3 < scoop_m3:
+        return False, f'container room {container_room_m3 * 1e3:.2f} L < one scoop'
+    cycles_needed = max(1, min_cycles - cycles_done)      # this cycle included
+    need = mission_elapsed + scoop_estimate + cycles_needed * cycle_estimate + return_reserve
+    if need > budget:
+        return False, (f'time: {mission_elapsed:.0f} s + scoop {scoop_estimate:.0f} s + {cycles_needed} cycle(s) x '
+                       f'{cycle_estimate:.0f} s + reserve {return_reserve:.0f} s > {budget:.0f} s')
+    return True, f'scoop {scoops_on_board + 1}/{scoops_per_trip}'
+
+
+def gate_drop_point(pose: tuple, hinge_x: float, drop_offset: float) -> tuple:
+    """Arena (x, y) where sand pushed out of the rear gate lands: drop_offset behind the
+    gate hinge line (hinge_x < 0 in base_footprint), on the rover's centreline."""
+    d = hinge_x - drop_offset
+    return pose[0] + d * math.cos(pose[2]), pose[1] + d * math.sin(pose[2])
+
+
+def discharge_correction(pose: tuple, drop_xy: tuple, target_xy: tuple, target_size: tuple, margin: float,
+                         max_drive: float = 0.3):
+    """Straight drive (m, + forward) that puts the drop point >= margin inside the
+    (axis-aligned) berm target: 0.0 if it already is, None if no straight drive along the
+    current heading can (the error is sideways, or the drive would be too long)."""
+    (tx, ty), (sx, sy) = target_xy, target_size
+
+    def inside(p):
+        return min(sx / 2 - abs(p[0] - tx), sy / 2 - abs(p[1] - ty)) >= margin - 1e-9
+    if inside(drop_xy):
+        return 0.0
+    c, s = math.cos(pose[2]), math.sin(pose[2])
+    # forward drive d moves the drop point by d * (c, s); aim it at the target centre
+    d = (tx - drop_xy[0]) * c + (ty - drop_xy[1]) * s
+    if abs(d) > max_drive or not inside((drop_xy[0] + d * c, drop_xy[1] + d * s)):
+        return None
+    return d
 
 
 def another_cycle(cycles_done: int, max_cycles: int, mission_elapsed: float, budget: float,

@@ -44,14 +44,42 @@
   <xacro:property name="chassis_mass" value="26.0"/>
   <xacro:property name="base_z" value="${chassis_clearance + chassis_height/2.0}"/>
 
-  <!-- Top compartments (on the chassis deck, x ranges along the chassis):
-       front: arm mount | middle: open-top sand bin | rear: enclosed electronics -->
-  <xacro:property name="bin_x_min" value="-0.10"/>
+  <!-- Deck layout (x ranges along the chassis): front: arm mount | from behind the
+       mount to the rear edge: the open-top material container, emptied through a
+       rear gate by a push plate (chassis.xacro).
+       SIMULATION DESIGN CHOICE (compliance_rework, not a mechanical-team decision):
+       the container was x -0.10..0.25 with 0.15 m walls and the electronics box on
+       the deck behind it. The arm can only pour into the front of the container
+       (arm_params.yaml: the pour lands at x 0.05..0.11), sand leaving a gate at
+       x -0.10 would land on the electronics box, and with 0.15 m walls the boom
+       passes the front wall with ~1 cm to spare (test/test_arm_sweep.py). So the
+       container runs to the chassis rear edge, its walls are 0.10 m, and the
+       electronics sit INSIDE the chassis body (ASSUMPTION: the real chassis has
+       that 0.31 x 0.44 x 0.18 m of internal space; the E-stop is not modelled). -->
+  <xacro:property name="bin_x_min" value="-0.45"/>
   <xacro:property name="bin_x_max" value="0.25"/>
   <xacro:property name="bin_width" value="0.44"/>
-  <xacro:property name="bin_height" value="0.15"/>
+  <xacro:property name="bin_height" value="0.10"/>
   <xacro:property name="bin_wall" value="0.01"/>
   <xacro:property name="bin_mass" value="2.0"/>
+  <!-- Rear gate: the container's rear wall, hinged along its top edge (axis +y);
+       0 = closed, positive swings the bottom edge rearward/up (open). -->
+  <xacro:property name="gate_mass" value="0.4"/>
+  <xacro:property name="gate_open" value="1.40"/>          <!-- rad, commanded open angle -->
+  <xacro:property name="gate_upper" value="1.50"/>
+  <xacro:property name="gate_effort" value="20.0"/>        <!-- N m -->
+  <!-- Push plate: slides along the container floor from just behind the front wall
+       toward the gate (prismatic, positive = rearward), pushing the load out. -->
+  <xacro:property name="pusher_mass" value="0.8"/>
+  <xacro:property name="pusher_thickness" value="0.01"/>
+  <xacro:property name="pusher_width" value="0.39"/>       <!-- 1.5 cm to each side wall -->
+  <xacro:property name="pusher_height" value="0.085"/>     <!-- 5 mm above the floor, 1 cm below the rim -->
+  <xacro:property name="pusher_floor_gap" value="0.005"/>
+  <xacro:property name="pusher_home_gap" value="0.015"/>   <!-- to the front wall at home (> 1 cm check clearance) -->
+  <!-- m; full stroke leaves the plate 1.5 cm inside the rear edge (x -0.435): only with
+       the gate open (with it closed the plate would reach the gate, test_container.py) -->
+  <xacro:property name="pusher_stroke" value="0.65"/>
+  <xacro:property name="pusher_effort" value="150.0"/>     <!-- N -->
   <xacro:property name="elec_x_min" value="-0.44"/>
   <xacro:property name="elec_x_max" value="-0.13"/>
   <xacro:property name="elec_width" value="0.44"/>
@@ -94,12 +122,18 @@
   <xacro:property name="arm_link_width" value="0.06"/>
   <xacro:property name="arm_link_height" value="0.05"/>
   <!-- joint limits (rad) and actuator limits -->
-  <xacro:property name="boom_lower" value="-0.20"/>
+  <!-- boom_lower -1.50 (was -0.20) lets the boom lean back past vertical over the
+       container, and bucket_upper 4.70 (was 3.20) lets the bucket stay upright
+       (level-carry) while it does; both are needed for the bucket-to-container
+       transfer (arm_params.yaml transfer path; test/test_arm_sweep.py). These are
+       SIMULATION ranges: whether real electric rotary drives give the boom 160 deg
+       and the bucket ~275 deg of travel is unverified. -->
+  <xacro:property name="boom_lower" value="-1.50"/>
   <xacro:property name="boom_upper" value="1.30"/>
   <xacro:property name="stick_lower" value="-2.00"/>
   <xacro:property name="stick_upper" value="0.05"/>
   <xacro:property name="bucket_lower" value="-0.10"/>
-  <xacro:property name="bucket_upper" value="3.20"/>
+  <xacro:property name="bucket_upper" value="4.70"/>
   <xacro:property name="arm_effort" value="120.0"/>        <!-- N m -->
   <xacro:property name="arm_velocity" value="1.0"/>        <!-- rad/s -->
 

@@ -1,12 +1,30 @@
 #!/usr/bin/env python3
 """Top-level mission sequencing for the CAC rover.
 
-State flow (excavate -> carry -> dump cycles, bounded by mission.num_cycles and
-mission.time_budget_sec):
+State flow (dig -> onboard container -> rear-gate discharge cycles, bounded by
+mission.num_cycles and mission.time_budget_sec):
 
-  START -> LOCALIZE -> SURVEY -> TRAVEL_TO_EXCAVATION -> EXCAVATION -> TRAVEL_TO_CONSTRUCTION
-        -> DUMP -> (back up, TRAVEL_TO_EXCAVATION ... while another_cycle()) -> RETURN -> COMPLETE
-  any state -> FAILED (terminal, with a logged reason)
+  START -> LOCALIZE -> SURVEY -> TRAVEL_TO_EXCAVATION
+    -> POSITION_ARM -> EXCAVATE -> VERIFY_BUCKET_PAYLOAD -> MOVE_TO_TRANSFER
+    -> RELEASE_TO_CONTAINER -> VERIFY_TRANSFER -> STOW_ARM
+       (-> POSITION_ARM again while mission_logic.another_scoop())
+    -> TRAVEL_TO_CONSTRUCTION -> POSITION_FOR_DISCHARGE -> DISCHARGE -> VERIFY_DELIVERY
+    -> (TRAVEL_TO_EXCAVATION ... while mission_logic.another_cycle()) -> RETURN -> COMPLETE
+  any state -> FAILED (terminal, logged reason) or STOPPED (stop request / deadline)
+
+Global guards, every tick before the state handler:
+  stop      /mission/stop (std_msgs/Empty topic or std_srvs/Trigger service; rulebook
+            Construction Protocol 12): cancel Nav2, zero velocity, hold the arm, gate and
+            plate at their MEASURED positions -> STOPPED. Latched and idempotent.
+  deadline  mission.time_budget_sec after the run started (Mission Conclusion 1): the
+            same, except a DISCHARGE already in progress may finish (grace period).
+  geometry  while the arm or a container mechanism moves, its MEASURED joints are checked
+            with arm_geometry: any two non-adjacent rover parts closer than
+            arm.monitor_clearance -> every actuator held, FAILED.
+  material  while the bucket holds sand, its holding capacity at the MEASURED pose is
+            computed every tick and any excess leaves it: into the container only when
+            everything leaving falls inside it, otherwise spilled where it is
+            (material_model.bucket_update). Nothing is booked for reaching a pose.
 
 How each transition is earned:
   LOCALIZE   turns in place in steps (rotate, pause) until marker_localizer has a
@@ -31,23 +49,43 @@ How each transition is earned:
              Nav2 has no recovery for it) the rover first makes the smallest
              costmap-checked turn or short drive that clears it
              (mission_logic.escape_motion).
-             The arm is stowed (and verified) before every leg.
-  EXCAVATION the arm runs its dig sequence; at the cut pose the bucket lip is
-             located through TF and, when the curl pose is reached, MaterialModel
-             credits one scoop only if the lip was in the excavation zone, at the
-             sand surface, the bucket had room and the dig site still had sand.
-             A rejected scoop is retried (mission.max_dig_attempts); then the
-             cycle is recorded as failed and no further cycle starts.
-  DUMP       the arm runs its dump sequence; at the pour pose MaterialModel credits
-             the bucket's load only if the lip is over the construction zone
-             (in / outside the berm target counted separately).
-  Cycles     after each dump, mission_logic.another_cycle() decides from the cycle
-             count and the time budget (elapsed + longest cycle + return reserve);
-             the next cycle backs straight up to the excavation goal when that is
-             costmap-clear (mission_logic.reverse_distance / straight_drive_safe).
-  No sand moves in Gazebo: the volumes are SIMULATED ESTIMATES
-  (material_model.py). The end-of-run summary (cycles, volumes, BCP-mass
-  estimate, failed actions) is in /mission_status and in the log.
+             Before every leg the arm is stowed and the gate closed and plate home,
+             all verified on /joint_states. Between goals that lie straight behind
+             or ahead the rover turns in place / drives straight (costmap-checked)
+             instead of letting the lattice planner loop through unseen ground.
+  POSITION_ARM          a short costmap-checked drive puts the cut-pose lip inside the
+                        excavation zone (mission_logic.dig_correction).
+  EXCAVATE              streams approach -> cut -> curl (arm.dig_sequence). The lip is
+                        located through TF at the cut pose; at the MEASURED curl pose
+                        MaterialModel books one scoop: lip in the zone and at the sand,
+                        site not exhausted, volume <= what the bucket holds there.
+  VERIFY_BUCKET_PAYLOAD streams curl -> approach (out of the sand) and succeeds when the
+                        bucket still holds >= material.min_payload_l. Otherwise the arm
+                        retracts and the cycle digs again (mission.max_dig_attempts).
+  MOVE_TO_TRANSFER      streams the validated level-carry lift (arm.transfer_sequence).
+  RELEASE_TO_CONTAINER  streams the pour pose and holds arm.pour_hold_sec.
+  VERIFY_TRANSFER       bucket loss == container gain + spilled since the lift began;
+                        a residue above material.transfer_residue_max is logged as partial.
+  STOW_ARM              streams back along the transfer path to stow (the residue spills
+                        on the way and is booked); then another scoop or drive off.
+  TRAVEL_TO_CONSTRUCTION  turn in place to face away from the berm and back straight up to
+                        the discharge pose (mission.construction_approach), Nav2 otherwise.
+  POSITION_FOR_DISCHARGE  the gate drop point (localized pose + URDF hinge) must lie
+                        mission.discharge_margin inside the berm target: else one straight
+                        correction drive, then one re-stage, then cycling stops (load kept).
+  DISCHARGE             gate open (measured) -> plate streamed through its stroke (stall
+                        and timeout detected) while MaterialModel books, every tick, what the
+                        MEASURED plate travel pushed out through the MEASURED-open gate at
+                        the measured drop point -> plate home (measured) -> gate closed
+                        (measured). Interlocks: the plate moves only with the gate measured
+                        open; the gate closes only with the plate measured home.
+  VERIFY_DELIVERY       delivered + left in the container == container before the discharge;
+                        the cycle is ok when sand landed in the berm target.
+  Cycles     mission_logic.another_cycle() decides from the cycle count, the time budget
+             (elapsed + longest cycle + return reserve) and the dead-reckoning drift budget.
+  No sand moves in Gazebo: the volumes are SIMULATED ESTIMATES (material_model.py). The
+  end-of-run summary (cycles, volumes by compartment, BCP-mass estimate, failed actions)
+  is in /mission_status and in the log.
 
 Goals come from config/arena_params.yaml `mission:` -- fixed zone geometry known
 before the run. This node never sees boulder/crater positions (those reach Nav2
@@ -69,9 +107,11 @@ from rclpy.action import ActionClient
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import JointState
-from std_msgs.msg import Float32, Float64, String
+from std_msgs.msg import Empty, Float32, Float64, String
+from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformException, TransformListener
 
+from cac_sim import arm_geometry as ag
 from cac_sim import mission_logic as ml
 from cac_sim import material_model as mm
 
@@ -80,13 +120,25 @@ class State(enum.Enum):
     START = 'START'
     LOCALIZE = 'LOCALIZE'
     SURVEY = 'SURVEY'
-    TRAVEL_TO_EXCAVATION = 'TRAVEL_TO_EXCAVATION'
-    EXCAVATION = 'EXCAVATION'
-    TRAVEL_TO_CONSTRUCTION = 'TRAVEL_TO_CONSTRUCTION'
-    DUMP = 'DUMP'
-    RETURN = 'RETURN'
+    TRAVEL_TO_EXCAVATION = 'TRAVEL_TO_EXCAVATION'           # 1
+    POSITION_ARM = 'POSITION_ARM'                           # 2
+    EXCAVATE = 'EXCAVATE'                                   # 3
+    VERIFY_BUCKET_PAYLOAD = 'VERIFY_BUCKET_PAYLOAD'         # 4
+    MOVE_TO_TRANSFER = 'MOVE_TO_TRANSFER'                   # 5
+    RELEASE_TO_CONTAINER = 'RELEASE_TO_CONTAINER'           # 6
+    VERIFY_TRANSFER = 'VERIFY_TRANSFER'                     # 7
+    STOW_ARM = 'STOW_ARM'                                   # 8
+    TRAVEL_TO_CONSTRUCTION = 'TRAVEL_TO_CONSTRUCTION'       # 9
+    POSITION_FOR_DISCHARGE = 'POSITION_FOR_DISCHARGE'       # 10
+    DISCHARGE = 'DISCHARGE'                                 # 11
+    VERIFY_DELIVERY = 'VERIFY_DELIVERY'                     # 12
+    RETURN = 'RETURN'                                       # 13 (or the next cycle)
     COMPLETE = 'COMPLETE'
     FAILED = 'FAILED'
+    STOPPED = 'STOPPED'
+
+
+_TERMINAL = (State.COMPLETE, State.FAILED, State.STOPPED)
 
 
 _LEG_OF_STATE = {State.TRAVEL_TO_EXCAVATION: 'excavation',
@@ -112,7 +164,7 @@ class MissionStateMachine(Node):
         dp('robot.footprint_rear', 0.47)
         dp('robot.footprint_half_width', 0.37)
         dp('mission.excavation_approach', [2.35, 0.0, 0.0])
-        dp('mission.construction_approach', [3.30, 0.0, 0.0])
+        dp('mission.construction_approach', [3.50, 0.0, math.pi])
         dp('mission.zone_cross_margin', 0.10)
         dp('mission.return_approach', [-3.55, 0.0, math.pi])
         dp('mission.arrival_xy_tolerance', 0.30)
@@ -133,17 +185,28 @@ class MissionStateMachine(Node):
         # (0.03-0.2 m measured) is unknown to the rover and not part of the estimate.
         dp('mission.drift_per_rad', 0.0136)
         dp('mission.drift_max', 0.15)
-        dp('robot.mass_kg', 50.55)
+        dp('robot.mass_kg', 51.75)
         dp('zones.berm_target', [4.0, 0.0])
-        dp('material.bucket_capacity_l', 1.183)
-        dp('material.fill_factor', 0.8)
+        dp('zones.berm_target_size', [0.9, 1.25])
+        dp('material.scoop_fill_l', 0.35)
+        dp('material.container_capacity_l', 27.5)
         dp('material.bulk_density_kg_m3', 1500.0)
         dp('material.max_cut_height', 0.05)
         dp('material.dig_cell', 0.25)
         dp('material.max_dig_depth', 0.15)
-        dp('material.cut_pose_index', 1)
-        dp('material.curl_pose_index', 2)
-        dp('material.pour_pose_index', 1)
+        dp('material.repose_deg', 30.0)
+        dp('material.min_payload_l', 0.10)
+        dp('material.transfer_residue_max', 0.05)
+        dp('material.discharge_efficiency', 0.97)
+        dp('material.discharge_onset', 0.15)
+        dp('material.pusher_stroke', 0.65)
+        dp('mission.reverse_max_dist', 1.5)
+        dp('mission.scoops_per_trip', 2)
+        dp('mission.scoop_estimate_sec', 60.0)
+        dp('mission.discharge_margin', 0.10)
+        dp('mission.discharge_drop_offset', 0.05)
+        dp('mission.position_timeout_sec', 20.0)
+        dp('mission.discharge_correction_max', 0.5)
         dp('arm.bucket_link', 'bucket_link')
         dp('arm.bucket_lip', [0.14, 0.0, -0.035])   # lip point in bucket_link (arm_params.yaml)
         dp('arm.dig_lip_forward', 0.94)             # lip ahead of base_footprint at the dig pose (FK)
@@ -180,10 +243,38 @@ class MissionStateMachine(Node):
         # Arm (optional: used only if these joints appear on /joint_states).
         dp('arm.joints', ['boom_joint', 'stick_joint', 'bucket_joint'])
         dp('arm.stow', [0.0, 0.0, 0.0])
-        dp('arm.dig_sequence', [0.0, 0.0, 0.0])    # flattened list of poses
-        dp('arm.dump_sequence', [0.0, 0.0, 0.0])
-        dp('arm.pose_tolerance', 0.08)
-        dp('arm.pose_timeout_sec', 8.0)
+        dp('arm.dig_sequence', [0.0, 0.0, 0.0])    # flattened lists of poses (arm_params.yaml)
+        dp('arm.verify_sequence', [0.0, 0.0, 0.0])
+        dp('arm.transfer_sequence', [0.0, 0.0, 0.0])
+        dp('arm.pour_sequence', [0.0, 0.0, 0.0])
+        dp('arm.stow_sequence', [0.0, 0.0, 0.0])
+        dp('arm.stream_rate_hz', 20.0)
+        dp('arm.stream_speed', 0.5)
+        dp('arm.tracking_tolerance', 0.03)
+        dp('arm.tracking_abort', 0.12)
+        dp('arm.pose_tolerance', 0.03)
+        dp('arm.pose_timeout_sec', 10.0)
+        dp('arm.pour_hold_sec', 1.5)
+        dp('arm.monitor_clearance', 0.005)
+        dp('container.gate_open', 1.40)
+        dp('container.gate_open_min', 1.20)
+        dp('container.gate_closed_max', 0.05)
+        dp('container.gate_timeout_sec', 8.0)
+        dp('container.pusher_stroke', 0.65)
+        dp('container.pusher_speed', 0.08)
+        dp('container.pusher_tolerance', 0.01)
+        dp('container.pusher_dwell_sec', 1.0)
+        dp('container.pusher_lag_max', 0.05)
+        dp('container.pusher_stall_sec', 5.0)
+        dp('container.pusher_timeout_sec', 25.0)
+        # Global guards (checked every tick before the state handler):
+        #  - stop request (/mission/stop topic or service; rulebook Construction Protocol 12:
+        #    end operations immediately on the power-off command) -> STOPPED at once;
+        #  - deadline: mission.time_budget_sec after the run started (Mission Conclusion 1:
+        #    inhibit all operations when the timer expires, except a sand dump already in
+        #    progress, which may finish within deadline_dump_grace_sec).
+        dp('mission.deadline_dump_grace_sec', 45.0)
+        dp('stop_zero_cmd_sec', 3.0)    # keep publishing zero velocity this long after a stop
 
         g = self.get_parameter
         self._enabled = bool(g('autonomy').value)
@@ -197,12 +288,24 @@ class MissionStateMachine(Node):
         self._cycles_left = self._max_cycles      # reported in /mission_status (kept for older tools)
         self._material = mm.MaterialModel(mm.MaterialParams.from_params({
             'material': {k: g(f'material.{k}').value for k in (
-                'bucket_capacity_l', 'fill_factor', 'bulk_density_kg_m3', 'max_cut_height', 'dig_cell',
-                'max_dig_depth')},
-            'zones': {'excavation_zone': g('zones.excavation_zone').value,
+                'scoop_fill_l', 'container_capacity_l', 'bulk_density_kg_m3', 'max_cut_height', 'dig_cell',
+                'max_dig_depth', 'discharge_efficiency', 'discharge_onset', 'pusher_stroke')},
+            'zones': {'starting_zone': g('zones.starting_zone').value, 'obstacle_zone': g('zones.obstacle_zone').value,
+                      'excavation_zone': g('zones.excavation_zone').value,
                       'construction_zone': g('zones.construction_zone').value,
-                      'berm_target': g('zones.berm_target').value},
+                      'berm_target': g('zones.berm_target').value,
+                      'berm_target_size': g('zones.berm_target_size').value},
             'arena': {'width': g('arena.width').value}}))
+        # Arm/container geometry from the installed URDF: FK, contact checks and bucket
+        # retention for the runtime monitor and the material bookkeeping. Without it the
+        # arm and the container mechanisms are never moved.
+        try:
+            self._geom, self._bucket = ag.load()
+            self._gate_hinge_x = float(self._geom.T('gate_link', {})[0, 3])
+        except Exception as e:      # noqa: BLE001 -- any failure means: no geometry, no arm motion
+            self._geom = self._bucket = None
+            self._gate_hinge_x = -0.45
+            self.get_logger().error(f'arm geometry unavailable ({e}): arm and container will not be moved')
         self._cycles = []           # one dict per started cycle
         self._cycle = None
         self._failed_actions = []   # [t, what, why] -- never counted as work
@@ -240,6 +343,11 @@ class MissionStateMachine(Node):
         self.create_subscription(JointState, '/joint_states', self._on_joints, 20)
         self._arm_pubs = {j: self.create_publisher(Float64, f'/arm/{j}/cmd', 10)
                           for j in g('arm.joints').value}
+        self._stop_request = None   # first stop reason; later requests only counted
+        self._stop_requests = 0
+        self._deadline_noted = False
+        self.create_subscription(Empty, '/mission/stop', lambda _: self._request_stop('/mission/stop topic'), 10)
+        self.create_service(Trigger, '/mission/stop', self._on_stop_service)
 
         self._state = None
         self._state_t0 = self.get_clock().now()
@@ -249,12 +357,19 @@ class MissionStateMachine(Node):
         self._goal_handle = None
         self._nav_result = None     # (status, error_code) once the action finishes
         self._goal_seq = 0          # results of older (cancelled/replaced) goals are ignored
-        self._arm_queue = []
-        self._arm_target = None
-        self._arm_t0 = None
-        self._arm_reached = 0       # poses of the current sequence reached so far
+        self._arm = None            # current streamed arm motion (_arm_start)
+        self._arm_stats = []        # [tag, max tracking error rad, lag s, duration s] per motion
+        self._mech_pubs = {j: self.create_publisher(Float64, f'/container/{j}/cmd', 10) for j in ag.MECH_JOINTS}
+        self._mech_set = {}
+        self._mech_active = False   # gate/plate moving (geometry monitor on)
+        self._container_pub = self.create_publisher(Float32, 'container_level', 10)  # litres in the container
+        self._dis = None            # DISCHARGE progress
+        self._release = None        # transfer snapshot (MOVE_TO_TRANSFER .. VERIFY_TRANSFER)
+        self._stow_next = None      # what STOW_ARM leads to
+        self._scoop_durations = []
         self._set_state(State.START)
         self.create_timer(0.1, self._tick)
+        self.create_timer(1.0 / float(g('arm.stream_rate_hz').value), self._arm_stream_tick)
         if not self._enabled:
             self.get_logger().info('autonomy:=false -- mission state machine idling, no goals will be sent.')
 
@@ -290,6 +405,7 @@ class MissionStateMachine(Node):
             'cycles': self._cycles,
             'material': {k: v for k, v in mat.items() if k != 'events'},
             'material_events': mat['events'],
+            'arm_motions': self._arm_stats,     # [tag, max tracking error rad, lag s, duration s]
             'robot_mass_kg': mass,
             # rulebook BP-Mass formula on the SIMULATED in-target volume (estimate, not a score)
             'bcp_mass_estimate': round(mm.bcp_mass(mat['deposited_in_target_cm3'], run_s / 60.0, mass), 3)
@@ -300,7 +416,8 @@ class MissionStateMachine(Node):
     def _publish_status(self, note: str = ''):
         self._status_pub.publish(String(data=json.dumps({
             'state': self._state.value, 'note': note, 'cycles_left': self._cycles_left,
-            'history': self._history, 'fail_reason': self._fail_reason, 'summary': self._run_summary()})))
+            'history': self._history, 'fail_reason': self._fail_reason, 'stop_requests': self._stop_requests,
+            'summary': self._run_summary()})))
 
     def _failed_action(self, what: str, why: str):
         self._failed_actions.append([round(self._mission_elapsed(), 1), what, why])
@@ -311,6 +428,62 @@ class MissionStateMachine(Node):
         self._failed_action('mission', reason)
         self.get_logger().error(f'MISSION FAILED: {reason}')
         self._set_state(State.FAILED, reason)
+
+    # ------------------------------------------------------------- stop guards
+
+    def _request_stop(self, source: str):
+        """Latch a stop request; acted on at the next tick (idempotent, never cleared)."""
+        self._stop_requests += 1
+        if self._stop_request is None:
+            self._stop_request = source
+            self.get_logger().warn(f'STOP requested ({source}).')
+
+    def _on_stop_service(self, request, response):
+        self._request_stop('/mission/stop service')
+        response.success = True
+        response.message = (f'stop latched ({self._stop_requests} request(s)); state '
+                            f'{self._state.value if self._state else "-"}')
+        return response
+
+    def _guard(self):
+        """Reason to stop the mission now, or None."""
+        if self._stop_request is not None:
+            return f'stop requested ({self._stop_request})'
+        if self._mission_t0 is None:
+            return None
+        budget = self.get_parameter('mission.time_budget_sec').value
+        over = self._mission_elapsed() - budget
+        if over < 0.0:
+            return None
+        if self._dump_in_progress() and over < self.get_parameter('mission.deadline_dump_grace_sec').value:
+            if not self._deadline_noted:
+                self._deadline_noted = True
+                self.get_logger().warn('Deadline reached during a sand dump: letting the dump in progress finish.')
+                self._history.append(['mission', 'deadline', 'dump in progress allowed to finish'])
+            return None
+        return f'deadline: {self._mission_elapsed():.0f} s >= time budget {budget:.0f} s'
+
+    def _stop(self, reason: str):
+        """Inhibit every motion: cancel Nav2, zero velocity, hold the arm where it is measured."""
+        if self._goal_handle is not None:
+            self._goal_handle.cancel_goal_async()
+        self._goal_seq += 1               # late Nav2 results are ignored
+        self._cmd_vel_pub.publish(Twist())
+        self._hold_actuators()
+        self._history.append(['mission', 'stopped', reason])
+        self.get_logger().warn(f'MISSION STOPPED: {reason}')
+        self._set_state(State.STOPPED, reason)
+
+    def _hold_actuators(self):
+        """Command the arm joints, the gate and the plate to their measured positions (no
+        further motion) and end any streamed motion."""
+        if self._arm is not None and self._arm['status'] == 'running':
+            self._arm['status'] = 'error:held (actuators stopped)'
+        self._mech_active = False
+        for pubs in (self._arm_pubs, self._mech_pubs):
+            for j, pub in pubs.items():
+                if j in self._joint_pos:
+                    pub.publish(Float64(data=float(self._joint_pos[j])))
 
     def _pose(self):
         """Localized (x, y, yaw) of base_footprint in map, or None."""
@@ -362,11 +535,154 @@ class MissionStateMachine(Node):
         n = len(self._arm_pubs)
         return [flat[k:k + n] for k in range(0, len(flat) - n + 1, n)]
 
-    def _arm_start(self, poses: list):
-        """Queue joint-space poses; _arm_step() drives through them."""
-        self._arm_queue = list(poses) if self._arm_present() else []
-        self._arm_target = None
-        self._arm_reached = 0
+    def _arm_q(self):
+        """Measured arm joints (tuple, arm.joints order) or None."""
+        return tuple(self._joint_pos[j] for j in self._arm_pubs) if self._arm_present() else None
+
+    def _arm_start(self, poses: list, tag: str = ''):
+        """Stream the joint path measured -> poses[0] -> poses[1] ... (_arm_stream_tick).
+
+        Without arm joint states nothing moves and the motion reports done with
+        'absent' set: anything that needs a MEASURED pose (scoop, transfer) then books
+        nothing. Without geometry the arm is never moved (status error)."""
+        q = self._arm_q()
+        if q is None:
+            self._arm = {'status': 'done', 'absent': True, 'reached': 0, 'tag': tag, 'max_err': 0.0}
+            return
+        if self._geom is None:
+            self._arm = {'status': 'error:no arm geometry (URDF) -- refusing to move the arm', 'absent': False,
+                         'reached': 0, 'tag': tag, 'max_err': 0.0}
+            return
+        g = self.get_parameter
+        poses = [tuple(float(v) for v in p) for p in poses]
+        plan = sum(max(abs(b - a) for a, b in zip(p, n)) for p, n in zip([q] + poses, poses)) \
+            / g('arm.stream_speed').value
+        self._arm = {'status': 'running', 'absent': False, 'tag': tag, 'wps': poses, 'k': 0, 'from': q, 's': 0.0,
+                     'set': q, 'reached': 0, 't0': self._now_s(), 't_last': None, 'max_err': 0.0, 'lag_sec': 0.0,
+                     'budget': 2.0 * plan + g('arm.pose_timeout_sec').value}
+
+    def _arm_status(self) -> str:
+        """'running' | 'done' | 'error:<reason>' of the current arm motion ('done' if none)."""
+        return 'done' if self._arm is None else self._arm['status']
+
+    def _arm_reached(self) -> int:
+        return 0 if self._arm is None else self._arm['reached']
+
+    def _arm_stream_tick(self, dt: float = None):
+        """Advance the streamed setpoint (arm.stream_rate_hz timer).
+
+        All joints are interpolated IN STEP between waypoints -- the path arm_geometry
+        checked -- with the furthest-moving joint at arm.stream_speed. The setpoint only
+        advances while every measured joint is within arm.tracking_tolerance of it, so the
+        arm never runs ahead of the verified path; a lag beyond arm.tracking_abort, or the
+        motion's time budget running out, ends the motion with an error. A waypoint is
+        reached when the setpoint is there and every MEASURED joint is within
+        arm.pose_tolerance of it."""
+        a = self._arm
+        if a is None or a['status'] != 'running':
+            return
+        g = self.get_parameter
+        now = self._now_s()
+        if dt is None:
+            dt = 0.0 if a['t_last'] is None else max(0.0, now - a['t_last'])
+        a['t_last'] = now
+        q = self._arm_q()
+        if q is None:
+            a['status'] = 'error:arm joint states lost during the motion'
+            return
+        target = a['wps'][a['k']]
+        err = max(abs(m - v) for m, v in zip(q, a['set']))
+        a['max_err'] = max(a['max_err'], err)
+        if err > g('arm.tracking_abort').value:
+            a['status'] = (f'error:arm tracking error {err:.3f} rad > arm.tracking_abort at setpoint '
+                           f'{[round(v, 3) for v in a["set"]]} (measured {[round(v, 3) for v in q]})')
+            return
+        if now - a['t0'] > a['budget']:
+            a['status'] = (f'error:arm motion "{a["tag"]}" exceeded its {a["budget"]:.0f} s budget at waypoint '
+                           f'{a["k"] + 1}/{len(a["wps"])} (measured {[round(v, 3) for v in q]})')
+            return
+        span = max(abs(b - x) for x, b in zip(a['from'], target))
+        if err <= g('arm.tracking_tolerance').value:
+            a['s'] = 1.0 if span < 1e-9 else min(1.0, a['s'] + dt * g('arm.stream_speed').value / span)
+        else:
+            a['lag_sec'] += dt
+        a['set'] = tuple(x + (b - x) * a['s'] for x, b in zip(a['from'], target))
+        for pub, v in zip(self._arm_pubs.values(), a['set']):
+            pub.publish(Float64(data=float(v)))
+        if a['s'] >= 1.0 and max(abs(m - b) for m, b in zip(q, target)) < g('arm.pose_tolerance').value:
+            a['reached'] += 1
+            a['k'] += 1
+            if a['k'] >= len(a['wps']):
+                a['status'] = 'done'
+                self._arm_stats.append([a['tag'], round(a['max_err'], 4), round(a['lag_sec'], 1),
+                                        round(now - a['t0'], 1)])
+            else:
+                a['from'], a['s'] = target, 0.0
+
+    def _mech_present(self) -> bool:
+        return all(j in self._joint_pos for j in self._mech_pubs)
+
+    def _mech_cmd(self, joint: str, value: float):
+        self._mech_pubs[joint].publish(Float64(data=float(value)))
+        self._mech_set[joint] = float(value)
+
+    def _gate_open(self) -> bool:
+        return self._joint_pos.get('gate_joint', 0.0) >= self.get_parameter('container.gate_open_min').value
+
+    def _gate_closed(self) -> bool:
+        return 'gate_joint' in self._joint_pos and \
+            self._joint_pos['gate_joint'] <= self.get_parameter('container.gate_closed_max').value
+
+    def _plate_home(self) -> bool:
+        return 'pusher_joint' in self._joint_pos and \
+            self._joint_pos['pusher_joint'] <= self.get_parameter('container.pusher_tolerance').value
+
+    def _bucket_state(self):
+        """(holding capacity m^3, releases into the container, lip xyz in base_footprint) at the
+        MEASURED arm pose, or None without joint states / geometry."""
+        q3 = self._arm_q()
+        if q3 is None or self._geom is None:
+            return None
+        q = dict(zip(ag.ARM_JOINTS, q3))
+        T = self._geom.T('bucket_link', q)
+        return (self._bucket.capacity(T), self._bucket.releases_into(T, self._geom.container),
+                tuple(self._geom.lip(q)))
+
+    def _material_tick(self):
+        """Sand the bucket cannot hold at its measured pose leaves it now (see the docstring)."""
+        if self._material.in_bucket_m3 <= 0.0:
+            return
+        st = self._bucket_state()
+        if st is None:
+            return
+        cap, into, lip = st
+        pose = self._pose()
+        zone = 'unknown'
+        if pose is not None:
+            c, s_ = math.cos(pose[2]), math.sin(pose[2])
+            zone = self._material.zone_of(pose[0] + c * lip[0] - s_ * lip[1], pose[1] + s_ * lip[0] + c * lip[1])
+        moved = self._material.bucket_update(self._scoop_id(), cap, into, zone, t=self._mission_elapsed())
+        c = self._cycle
+        if c is not None:
+            c['transferred_l'] = round(c.get('transferred_l', 0.0) + moved['transferred'] * 1e3, 4)
+            c['spilled_l'] = round(c.get('spilled_l', 0.0) + (moved['spilled'] + moved['overflow']) * 1e3, 4)
+        if any(v > 0 for v in moved.values()):
+            self._payload_pub.publish(Float32(data=self._material.in_bucket_m3 * 1000.0))
+
+    def _scoop_id(self) -> str:
+        c = self._cycle
+        return f'cycle{c["cycle"]}-dig{c.get("dig_seq", 0)}' if c is not None else 'no-cycle'
+
+    def _monitor_geometry(self):
+        """Contacts at the MEASURED joints while the arm or a container mechanism moves."""
+        moving = (self._arm is not None and self._arm['status'] == 'running') or self._mech_active
+        if not moving or self._geom is None:
+            return None
+        q = {j: v for j, v in self._joint_pos.items() if j in ag.ARM_JOINTS + ag.MECH_JOINTS}
+        if not all(j in q for j in ag.ARM_JOINTS):
+            return None
+        hit = self._geom.contacts(q, clearance=self.get_parameter('arm.monitor_clearance').value)
+        return hit or None
 
     def _lip(self, frame: str):
         """Bucket-lip point (x, y, z) in `frame` from TF (joint states -> robot_state_publisher), or None."""
@@ -386,27 +702,6 @@ class MissionStateMachine(Node):
         rz = pz + 2.0 * (ux * cy - uy * cx)
         return tr.x + rx, tr.y + ry, tr.z + rz
 
-    def _arm_step(self) -> str:
-        """'running' | 'done' | 'error:<reason>'. Each pose must be reached
-        (|error| < arm.pose_tolerance on every joint) within arm.pose_timeout_sec."""
-        if self._arm_target is None:
-            if not self._arm_queue:
-                return 'done'
-            self._arm_target = self._arm_queue.pop(0)
-            self._arm_t0 = self._now_s()
-        for (j, pub), q in zip(self._arm_pubs.items(), self._arm_target):
-            pub.publish(Float64(data=float(q)))
-        tol = self.get_parameter('arm.pose_tolerance').value
-        if all(abs(self._joint_pos.get(j, 1e9) - q) < tol for j, q in zip(self._arm_pubs, self._arm_target)):
-            self._arm_target = None
-            self._arm_reached += 1
-            return 'running' if self._arm_queue else 'done'
-        if self._now_s() - self._arm_t0 > self.get_parameter('arm.pose_timeout_sec').value:
-            err = {j: round(self._joint_pos.get(j, float('nan')) - q, 3)
-                   for j, q in zip(self._arm_pubs, self._arm_target)}
-            return f'error:arm did not reach {self._arm_target} (joint errors {err})'
-        return 'running'
-
     # --------------------------------------------------------------------- legs
 
     def _start_leg(self, state: State, reverse_first: bool = False):
@@ -418,7 +713,12 @@ class MissionStateMachine(Node):
         # primary goal touches the excavation boulder and failed NO_VALID_PATH every cycle)
         if leg == 'excavation' and self._last_dig_cand is not None:
             self._leg['cand'] = self._last_dig_cand
-        self._arm_start(self._arm_poses('arm.stow'))
+        self._arm_start(self._arm_poses('arm.stow'), 'stow before leg')
+        self._leg['t_stow'] = self._now_s()
+        if self._mech_present():           # drive only with the gate shut and the plate home
+            self._mech_cmd('pusher_joint', 0.0)
+            if self._plate_home():
+                self._mech_cmd('gate_joint', 0.0)
         self._set_state(state, f'goal {self._leg["candidates"][0]}')
 
     def _nav2_ready(self) -> bool:
@@ -473,10 +773,13 @@ class MissionStateMachine(Node):
         self._nav_client.send_goal_async(goal).add_done_callback(lambda f: self._on_goal_response(f, seq))
 
     def _on_goal_response(self, future, seq):
-        # responses/results of a goal that was cancelled or replaced are ignored
-        if seq != self._goal_seq:
-            return
+        # responses/results of a goal that was cancelled or replaced are ignored; a goal
+        # Nav2 accepted after it was superseded (stop, scan stop, timeout) is cancelled
         handle = future.result()
+        if seq != self._goal_seq:
+            if handle is not None and handle.accepted:
+                handle.cancel_goal_async()
+            return
         if not handle.accepted:
             self._nav_result = (GoalStatus.STATUS_ABORTED, ml.NONE)
             return
@@ -495,9 +798,20 @@ class MissionStateMachine(Node):
     def _run_leg(self, on_success):
         leg = self._leg
         if leg['phase'] == 'stow':
-            arm = self._arm_step()
+            arm = self._arm_status()
             if arm.startswith('error'):
+                self._hold_actuators()
                 return self._fail(f'[{leg["name"]}] {arm[6:]}')
+            if self._mech_present() and not (self._gate_closed() and self._plate_home()):
+                if self._plate_home():
+                    self._mech_cmd('gate_joint', 0.0)
+                if self._now_s() - leg['t_stow'] > self.get_parameter('container.gate_timeout_sec').value + \
+                        self.get_parameter('container.pusher_timeout_sec').value:
+                    self._hold_actuators()
+                    return self._fail(f'[{leg["name"]}] container not closed before driving (gate '
+                                      f'{self._joint_pos.get("gate_joint", float("nan")):.2f} rad, plate '
+                                      f'{self._joint_pos.get("pusher_joint", float("nan")):.3f} m)')
+                return
             if arm == 'done':
                 leg['phase'] = 'send'
                 if leg.pop('reverse_first', False):
@@ -708,7 +1022,7 @@ class MissionStateMachine(Node):
         instead of ending the whole run as FAILED (sand already deposited stays counted)."""
         c = self._cycle
         if leg_name == 'construction' and c is not None and not c.get('t_end'):
-            c['result'] = f'failed: construction leg failed, sand left in the bucket ({reason})'
+            c['result'] = f'failed: construction leg failed, sand left in the container ({reason})'
             c['t_end'] = round(self._mission_elapsed(), 1)
             why = c['result']
         else:
@@ -720,34 +1034,48 @@ class MissionStateMachine(Node):
         self._start_leg(State.RETURN)
 
     def _start_reverse(self, leg):
-        """Back straight up to the leg's goal if it lies behind and the sweep is clear;
-        otherwise leave the leg to Nav2. The rover first turns in place to the goal
-        heading (if that sweep is clear): backing up along an arrival heading 17 deg off
-        left it 0.22 m beside the goal, and Nav2's re-approach stopped where the bucket
-        would dig in the construction zone (seed 10, E1)."""
+        """Drive straight to the leg's goal when it lies straight ahead or behind, instead of
+        leaving it to the lattice planner (no reverse primitives: it would turn around and
+        back, sweeping the 1.13 m rover through full circles over unseen ground):
+          ahead:  drive forward to the goal position (the camera sees the way); the leg's
+                  final turn in place then sets the heading. Used between the excavation
+                  pose and the discharge pose, which face opposite ways 1.15 m apart.
+          behind: turn in place to the goal heading (if that sweep is clear), then back up.
+                  Backing up along an arrival heading 17 deg off left the rover 0.22 m
+                  beside the goal (seed 10, E1), hence the turn first.
+        Every motion is costmap-checked first; otherwise Nav2 does the leg."""
         if not leg.get('aligned') and self._goal_blocked(leg['candidates'][leg['cand']]):
             leg['cand'] = self._next_free_candidate(leg)
         pose, goal = self._pose(), leg['candidates'][leg['cand']]
         pad = self.get_parameter('mission.footprint_padding').value
-        if pose is not None and not leg.get('aligned') and abs(ml.angle_diff(goal[2], pose[2])) > math.radians(3.0) \
-                and ml.reverse_distance(pose, goal) is not None and self._costmap is not None \
-                and ml.turn_in_place_safe(self._costmap, pose, goal[2], self._fp, pad):
+        rmax = self.get_parameter('mission.reverse_max_dist').value
+        dist = None
+        if pose is not None and not leg.get('aligned'):
+            dist = ml.forward_distance(pose, goal, max_dist=rmax)
+            if dist is not None and (self._costmap is None or not ml.straight_drive_safe(
+                    self._costmap, pose, dist, self._fp, pad)):
+                dist = None
+        if dist is None and pose is not None and not leg.get('aligned') \
+                and abs(ml.angle_diff(goal[2], pose[2])) > math.radians(3.0) \
+                and ml.reverse_distance((pose[0], pose[1], goal[2]), goal, max_dist=rmax) is not None \
+                and self._costmap is not None and ml.turn_in_place_safe(self._costmap, pose, goal[2], self._fp, pad):
             leg['aligned'] = True
             leg['phase'] = 'reverse_align'
             leg['turn_t0'] = self._now_s()
             turn = math.degrees(ml.angle_diff(goal[2], pose[2]))
             self._history.append([leg['name'], 'align', f'{turn:+.0f} deg'])
             return
-        dist = None if pose is None else ml.reverse_distance(pose, goal)
+        if dist is None and pose is not None:
+            dist = ml.reverse_distance(pose, goal, max_dist=rmax)
         if dist is None or self._costmap is None or not ml.straight_drive_safe(
                 self._costmap, pose, dist, self._fp, pad):
-            why = ('no localized pose' if pose is None else 'goal not straight behind' if dist is None
-                   else 'no costmap' if self._costmap is None else 'reverse sweep not clear in the costmap')
-            self._history.append([leg['name'], 'reverse_skipped', why])
+            why = ('no localized pose' if pose is None else 'goal not straight ahead or behind' if dist is None
+                   else 'no costmap' if self._costmap is None else 'straight sweep not clear in the costmap')
+            self._history.append([leg['name'], 'direct_drive_skipped', why])
             leg['phase'] = 'send'
             return
-        self.get_logger().info(f'[{leg["name"]}] backing up {-dist:.2f} m to the goal.')
-        self._history.append([leg['name'], 'reverse', f'{dist:+.2f} m'])
+        self.get_logger().info(f'[{leg["name"]}] driving straight {dist:+.2f} m toward the goal.')
+        self._history.append([leg['name'], 'reverse' if dist < 0 else 'forward', f'{dist:+.2f} m'])
         leg['phase'] = 'reverse'
         leg['reverse'] = {'start': pose, 'dist': dist, 't0': self._now_s()}
 
@@ -797,7 +1125,17 @@ class MissionStateMachine(Node):
 
     def _tick(self):
         self._track_rotation()
-        if self._enabled:
+        if self._state not in _TERMINAL:
+            why = self._guard()
+            if why is not None:
+                return self._stop(why)
+            hit = self._monitor_geometry()
+            if hit:
+                self._failed_action('geometry monitor', ', '.join(hit))
+                return self._arm_fault('geometry monitor', f'error:measured joints put {", ".join(hit)} closer than '
+                                                           'arm.monitor_clearance')
+        self._material_tick()
+        if self._enabled or self._state == State.STOPPED:
             getattr(self, f'_handle_{self._state.name.lower()}')()
 
     def _handle_start(self):
@@ -869,20 +1207,25 @@ class MissionStateMachine(Node):
                 self._rot_base = self._rot_since_fix
             n = len(self._cycles) + 1
             self._cycle = {'cycle': n, 't_start': round(self._mission_elapsed(), 1), 'dig_attempts': 0,
-                           'scoop_l': 0.0, 'dump_l': 0.0, 'in_target': None, 'ok': False, 'result': 'digging',
-                           'rot_start': self._rot_since_fix}
+                           'scoops': 0, 'scoop_l': 0.0, 'transferred_l': 0.0, 'spilled_l': 0.0,
+                           'delivered_in_target_l': 0.0, 'delivered_outside_l': 0.0, 'residue_l': 0.0,
+                           'in_target': None, 'ok': False, 'result': 'digging', 'rot_start': self._rot_since_fix,
+                           'restaged': False}
             self._cycles.append(self._cycle)
-            self._start_dig()
+            self._start_position_arm()
         self._run_leg(arrived)
 
-    def _start_dig(self):
+    # ---------------------------------------------------- 2-8: dig and transfer
+
+    def _start_position_arm(self):
         c = self._cycle
         c['dig_attempts'] += 1
+        c['dig_seq'] = c.get('dig_seq', 0) + 1
         self._cut_lip = None
-        self._scoop_ev = None
         self._dig_move = None
-        # Arrival tolerance can leave the dig-pose lip at/over the excavation zone's
-        # far edge: nudge straight along the heading first (costmap-checked).
+        self._scoop_t0 = self._mission_elapsed()
+        # Arrival tolerance can leave the cut-pose lip at/over the excavation zone's far
+        # edge: nudge straight along the heading first (costmap-checked).
         pose = self._pose()
         if pose is not None:
             g = self.get_parameter
@@ -900,99 +1243,358 @@ class MissionStateMachine(Node):
                                            'inside the excavation zone.')
                 else:
                     self._history.append(['excavation', 'reposition_skipped', 'sweep not clear in the costmap'])
-        if self._dig_move is None:
-            self._arm_start(self._arm_poses('arm.dig_sequence'))
-        self._set_state(State.EXCAVATION, f'cycle {c["cycle"]}: dig pass {c["dig_attempts"]}')
+        self._set_state(State.POSITION_ARM, f'cycle {c["cycle"]}: dig pass {c["dig_attempts"]}')
 
-    def _handle_excavation(self):
-        c = self._cycle
+    def _handle_position_arm(self):
         if self._dig_move is not None:
-            if self._drive_straight_step(self._dig_move):
-                self._dig_move = None
-                self._arm_start(self._arm_poses('arm.dig_sequence'))
-            return
-        arm = self._arm_step()
+            if not self._drive_straight_step(self._dig_move):
+                return
+            self._dig_move = None
+        self._arm_start(self._arm_poses('arm.dig_sequence'), 'dig')
+        self._set_state(State.EXCAVATE, f'cycle {self._cycle["cycle"]}: scoop {self._cycle["scoops"] + 1}')
+
+    def _arm_fault(self, where: str, status: str):
+        """An arm/container motion failed: hold every actuator where it is and abort."""
+        self._hold_actuators()
+        if self._cycle is not None and not self._cycle.get('t_end'):
+            self._cycle['result'] = f'failed: {where}: {status[6:]}'
+            self._cycle['t_end'] = round(self._mission_elapsed(), 1)
+        self._fail(f'{where}: {status[6:]}')
+
+    def _handle_excavate(self):
+        c = self._cycle
+        arm = self._arm_status()
         if arm.startswith('error'):
-            c['result'] = 'arm error while digging'
-            return self._fail(f'excavation: {arm[6:]}')
-        g = self.get_parameter
-        if self._cut_lip is None and self._arm_reached > g('material.cut_pose_index').value:
+            return self._arm_fault('excavate', arm)
+        if self._cut_lip is None and self._arm_reached() >= 2:        # approach, cut reached (measured)
             self._cut_lip = (self._lip('map'), self._lip('base_footprint'))
-        if self._scoop_ev is None and self._arm_reached > g('material.curl_pose_index').value:
-            lip_map, lip_base = self._cut_lip if self._cut_lip else (None, None)
-            self._scoop_ev = self._material.scoop(
-                f'cycle{c["cycle"]}-dig{c["dig_attempts"]}', lip_map or (float('nan'),) * 3,
-                pose_reached=lip_map is not None, t=self._mission_elapsed())
-            if not self._scoop_ev.accepted and lip_map is None:
-                self._scoop_ev.reason = 'bucket lip not available from TF at the cut pose'
-            self._scoop_ev.detail['lip_base'] = [round(v, 3) for v in lip_base] if lip_base else None
-            self._payload_pub.publish(Float32(data=self._material.in_bucket_m3 * 1000.0))
-            self._publish_status()
         if arm != 'done':
             return
-        ev = self._scoop_ev
-        if ev is None:      # no arm (or a sequence shorter than the curl index): nothing was dug
-            ev = self._material.scoop(f'cycle{c["cycle"]}-dig{c["dig_attempts"]}', (float('nan'),) * 3,
-                                      pose_reached=False, t=self._mission_elapsed())
-            ev.reason = 'arm not present or dig sequence incomplete'
-        if ev.accepted:
-            c['scoop_l'] = round(ev.volume_m3 * 1000.0, 3)
-            self.get_logger().info(f'Cycle {c["cycle"]}: scooped {c["scoop_l"]:.3f} L (SIMULATED estimate) at lip '
-                                   f'({ev.lip[0]:.2f}, {ev.lip[1]:.2f}, {ev.lip[2]:.3f}).')
-            self._history.append(['excavation', 'scooped', f'{c["scoop_l"]:.3f} L (simulated)'])
-            return self._start_leg(State.TRAVEL_TO_CONSTRUCTION)
-        self.get_logger().warn(f'Cycle {c["cycle"]}: scoop NOT credited: {ev.reason}')
-        self._failed_action(f'cycle {c["cycle"]} scoop {c["dig_attempts"]}', ev.reason)
-        self._history.append(['excavation', 'scoop_rejected', ev.reason])
-        if c['dig_attempts'] < self.get_parameter('mission.max_dig_attempts').value:
-            return self._start_dig()
-        c['result'] = f'failed: no sand collected ({ev.reason})'
+        absent = self._arm is None or self._arm.get('absent', False)
+        lip_map, lip_base = self._cut_lip if self._cut_lip else (None, None)
+        st = None if absent else self._bucket_state()
+        ev = self._material.scoop(self._scoop_id(), lip_map or (float('nan'),) * 3,
+                                  pose_reached=lip_map is not None and st is not None,
+                                  hold_capacity_m3=st[0] if st else 0.0, t=self._mission_elapsed())
+        if not ev.accepted and absent:
+            ev.reason = 'arm joints not on /joint_states: nothing dug'
+        elif not ev.accepted and lip_map is None:
+            ev.reason = 'bucket lip not available from TF at the cut pose'
+        elif not ev.accepted and st is None:
+            ev.reason = 'no measured curl pose (joint states or geometry missing)'
+        ev.detail['lip_base'] = [round(v, 3) for v in lip_base] if lip_base else None
+        self._payload_pub.publish(Float32(data=self._material.in_bucket_m3 * 1000.0))
+        if not ev.accepted:
+            return self._dig_failed(ev.reason)
+        c['scoop_l'] = round(c['scoop_l'] + ev.volume_m3 * 1000.0, 4)
+        self.get_logger().info(f'Cycle {c["cycle"]}: scooped {ev.volume_m3 * 1e3:.3f} L (SIMULATED estimate; '
+                               f'bucket holds {ev.detail["hold_l"]:.3f} L at the measured curl pose) at lip '
+                               f'({ev.lip[0]:.2f}, {ev.lip[1]:.2f}, {ev.lip[2]:.3f}).')
+        self._history.append(['excavation', 'scooped', f'{ev.volume_m3 * 1e3:.3f} L (simulated)'])
+        self._arm_start(self._arm_poses('arm.verify_sequence'), 'verify')
+        self._set_state(State.VERIFY_BUCKET_PAYLOAD, f'cycle {c["cycle"]}: lifting the loaded bucket')
+
+    def _dig_failed(self, why: str):
+        """A dig pass yielded no usable payload: retract the arm (out of the sand, stowed)
+        before anything else moves, then dig again or end the cycle."""
+        c = self._cycle
+        self.get_logger().warn(f'Cycle {c["cycle"]}: dig pass {c["dig_attempts"]} failed: {why}')
+        self._failed_action(f'cycle {c["cycle"]} dig {c["dig_attempts"]}', why)
+        self._history.append(['excavation', 'dig_failed', why])
+        again = c['dig_attempts'] < self.get_parameter('mission.max_dig_attempts').value
+        poses = self._arm_poses('arm.verify_sequence') + self._arm_poses('arm.stow')
+        self._start_stow(poses, 'redig' if again else 'dig_failed', f'retract after failed dig: {why}')
+
+    def _handle_verify_bucket_payload(self):
+        c = self._cycle
+        arm = self._arm_status()
+        if arm.startswith('error'):
+            return self._arm_fault('verify bucket payload', arm)
+        if arm != 'done':
+            return
+        held = self._material.in_bucket_m3        # anything the bucket could not hold already left it
+        need = self.get_parameter('material.min_payload_l').value / 1000.0
+        if held < need:
+            return self._dig_failed(f'bucket holds {held * 1e3:.3f} L after lifting (< {need * 1e3:.2f} L)')
+        c['payload_l'] = round(held * 1e3, 4)
+        self._release = {'bucket': held, 'container': self._material.in_container_m3,
+                         'spilled': self._material.spilled_total_m3, 't_hold': None}
+        self._history.append(['transfer', 'payload_verified', f'{held * 1e3:.3f} L'])
+        self._arm_start(self._arm_poses('arm.transfer_sequence'), 'transfer')
+        self._set_state(State.MOVE_TO_TRANSFER, f'cycle {c["cycle"]}: {held * 1e3:.3f} L to the container')
+
+    def _handle_move_to_transfer(self):
+        arm = self._arm_status()
+        if arm.startswith('error'):
+            return self._arm_fault('move to transfer', arm)
+        if arm != 'done':
+            return
+        self._arm_start(self._arm_poses('arm.pour_sequence'), 'pour')
+        self._set_state(State.RELEASE_TO_CONTAINER, f'cycle {self._cycle["cycle"]}: pouring into the container')
+
+    def _handle_release_to_container(self):
+        arm = self._arm_status()
+        if arm.startswith('error'):
+            return self._arm_fault('release to container', arm)
+        if arm != 'done':
+            return
+        r = self._release
+        if r['t_hold'] is None:
+            r['t_hold'] = self._now_s()
+        if self._now_s() - r['t_hold'] < self.get_parameter('arm.pour_hold_sec').value:
+            return
+        self._set_state(State.VERIFY_TRANSFER)
+        self._verify_transfer()
+
+    def _handle_verify_transfer(self):
+        self._verify_transfer()
+
+    def _verify_transfer(self):
+        """Bucket loss == container gain + spilled since the lift began (all booked from
+        measured poses by _material_tick); then stow."""
+        c, r, m = self._cycle, self._release, self._material
+        loss = r['bucket'] - m.in_bucket_m3
+        gain = m.in_container_m3 - r['container']
+        spilled = m.spilled_total_m3 - r['spilled']
+        if abs(loss - gain - spilled) > 1e-9:
+            return self._fail(f'transfer bookkeeping mismatch: bucket -{loss * 1e3:.4f} L, container '
+                              f'+{gain * 1e3:.4f} L, spilled {spilled * 1e3:.4f} L')
+        residue = m.in_bucket_m3
+        c['residue_l'] = round(c['residue_l'] + residue * 1e3, 4)
+        txt = (f'{gain * 1e3:.3f} L into the container, {spilled * 1e3:.3f} L spilled, '
+               f'{residue * 1e3:.3f} L left in the bucket')
+        self._history.append(['transfer', 'verified', txt])
+        self.get_logger().info(f'Cycle {c["cycle"]}: transfer verified: {txt} (SIMULATED estimate).')
+        if gain <= mm.MaterialModel.EPS:
+            self._failed_action(f'cycle {c["cycle"]} transfer', 'no sand reached the container')
+        else:
+            c['scoops'] += 1          # scoops whose sand reached the container (partial included)
+            if residue > self.get_parameter('material.transfer_residue_max').value * r['bucket']:
+                self._history.append(['transfer', 'partial',
+                                      f'{residue / r["bucket"] * 100:.0f} % stayed in the bucket'])
+        self._scoop_durations.append(self._mission_elapsed() - self._scoop_t0)
+        then = 'policy'
+        if gain <= mm.MaterialModel.EPS:          # counts as a failed dig pass
+            then = 'redig' if c['dig_attempts'] < self.get_parameter('mission.max_dig_attempts').value \
+                else 'dig_failed'
+        self._start_stow(self._arm_poses('arm.stow_sequence'), then, 'transfer done')
+
+    def _start_stow(self, poses: list, then: str, note: str = ''):
+        self._stow_next = then
+        self._arm_start(poses, 'stow')
+        self._set_state(State.STOW_ARM, note)
+
+    def _handle_stow_arm(self):
+        c = self._cycle
+        arm = self._arm_status()
+        if arm.startswith('error'):
+            return self._arm_fault('stow arm', arm)
+        if arm != 'done':
+            return
+        then, self._stow_next = self._stow_next, None
+        if then == 'redig':
+            return self._start_position_arm()
+        if then == 'policy':
+            g = self.get_parameter
+            est = max(self._scoop_durations + [g('mission.scoop_estimate_sec').value])
+            done = [x['duration_sec'] for x in self._cycles if x.get('ok') and 'duration_sec' in x]
+            more, why = ml.another_scoop(c['scoops'], int(g('mission.scoops_per_trip').value),
+                                         self._material.container_room_m3, self._material.p.scoop_fill_m3,
+                                         len([x for x in self._cycles if x.get('ok')]), self._mission_elapsed(),
+                                         g('mission.time_budget_sec').value, est,
+                                         max(done + [g('mission.first_cycle_estimate_sec').value]),
+                                         g('mission.return_reserve_sec').value)
+            self._history.append(['excavation', 'another_scoop' if more else 'drive_off', why])
+            if more:
+                c['dig_attempts'] = 0
+                return self._start_position_arm()
+        if self._material.in_container_m3 > mm.MaterialModel.EPS:
+            return self._start_leg(State.TRAVEL_TO_CONSTRUCTION, reverse_first=True)
+        # nothing on board: the cycle failed
+        c['result'] = 'failed: no sand in the container'
         c['t_end'] = round(self._mission_elapsed(), 1)
         self._cycles_left = 0
         self._history.append(['cycle', 'failed', c['result']])
         self._start_leg(State.RETURN)
 
+    # ----------------------------------------------- 9-12: carry and discharge
+
     def _handle_travel_to_construction(self):
         def arrived():
-            self._pour_ev = None
-            self._arm_start(self._arm_poses('arm.dump_sequence'))
-            self._set_state(State.DUMP, f'cycle {self._cycle["cycle"]}: pouring')
+            self._pos = {'t0': self._now_s(), 'move': None, 'corrected': False}
+            self._set_state(State.POSITION_FOR_DISCHARGE, f'cycle {self._cycle["cycle"]}')
         self._run_leg(arrived)
 
-    def _handle_dump(self):
-        c = self._cycle
-        arm = self._arm_step()
-        if arm.startswith('error'):
-            c['result'] = 'arm error while dumping'
-            return self._fail(f'dump: {arm[6:]}')
-        if self._pour_ev is None and self._arm_reached > self.get_parameter('material.pour_pose_index').value:
-            lip_map, lip_base = self._lip('map'), self._lip('base_footprint')
-            self._pour_ev = self._material.dump(f'cycle{c["cycle"]}', lip_map or (float('nan'),) * 3,
-                                                pose_reached=lip_map is not None, t=self._mission_elapsed())
-            self._pour_ev.detail['lip_base'] = [round(v, 3) for v in lip_base] if lip_base else None
-            self._payload_pub.publish(Float32(data=self._material.in_bucket_m3 * 1000.0))
-            self._publish_status()
-        if arm != 'done':
+    def _drop_point(self):
+        pose = self._pose()
+        if pose is None:
+            return None, None
+        return pose, ml.gate_drop_point(pose, self._gate_hinge_x,
+                                        self.get_parameter('mission.discharge_drop_offset').value)
+
+    def _handle_position_for_discharge(self):
+        c, p, g = self._cycle, self._pos, self.get_parameter
+        if p['move'] is not None:
+            if not self._drive_straight_step(p['move']):
+                return
+            p['move'] = None
+        pose, drop = self._drop_point()
+        margin_req = g('mission.discharge_margin').value
+        if drop is not None and self._material.target_margin(*drop) >= margin_req:
+            c['drop_xy'] = [round(v, 3) for v in drop]
+            self._history.append(['discharge', 'positioned', f'drop point ({drop[0]:.2f}, {drop[1]:.2f}), '
+                                  f'{self._material.target_margin(*drop):.2f} m inside the target'])
+            return self._start_discharge()
+        timed_out = self._elapsed() > g('mission.position_timeout_sec').value
+        if drop is None and not timed_out:
             return
-        ev = self._pour_ev
+        if drop is not None and not p['corrected'] and not timed_out:
+            p['corrected'] = True
+            mp = self._material.p
+            d = ml.discharge_correction(pose, drop, mp.berm_target_xy, mp.berm_target_size, margin_req,
+                                        max_drive=g('mission.discharge_correction_max').value)
+            if d is not None and abs(d) > 0.01 and self._costmap is not None and ml.straight_drive_safe(
+                    self._costmap, pose, d, self._fp, g('mission.footprint_padding').value):
+                p['move'] = {'start': pose, 'dist': d, 't0': self._now_s()}
+                self._history.append(['discharge', 'correct', f'{d:+.2f} m'])
+                return
+        why = ('no localized pose' if drop is None else
+               f'drop point ({drop[0]:.2f}, {drop[1]:.2f}) is {self._material.target_margin(*drop):+.2f} m from the '
+               f'target edge (need >= {margin_req:.2f} m inside)')
+        if not c['restaged']:
+            c['restaged'] = True
+            self._history.append(['discharge', 'restage', why])
+            return self._start_leg(State.TRAVEL_TO_CONSTRUCTION)
+        self._end_cycle_without_discharge(f'not positioned for discharge: {why}')
+
+    def _end_cycle_without_discharge(self, why: str):
+        c = self._cycle
+        c['result'] = f'failed: {why} (load kept in the container)'
         c['t_end'] = round(self._mission_elapsed(), 1)
-        if ev is not None and ev.accepted:
-            c['dump_l'] = round(ev.volume_m3 * 1000.0, 3)
-            c['in_target'] = bool(ev.detail.get('in_target'))
-            c['ok'] = c['in_target']
-            c['result'] = 'ok: deposited in the berm target' if c['ok'] else 'deposited OUTSIDE the berm target'
-            self.get_logger().info(f'Cycle {c["cycle"]}: poured {c["dump_l"]:.3f} L (SIMULATED estimate) at lip '
-                                   f'({ev.lip[0]:.2f}, {ev.lip[1]:.2f}); {c["result"]}.')
-            self._history.append(['dump', 'poured', f'{c["dump_l"]:.3f} L, {c["result"]}'])
-            if not c['ok']:
-                self._failed_action(f'cycle {c["cycle"]} dump', c['result'])
-        else:
-            why = ev.reason if ev is not None else 'arm not present or dump sequence incomplete'
-            c['result'] = f'failed: dump not credited ({why})'
-            self.get_logger().warn(f'Cycle {c["cycle"]}: {c["result"]}')
-            self._failed_action(f'cycle {c["cycle"]} dump', why)
-            self._history.append(['dump', 'dump_rejected', why])
-        # a later cycle also pays for backing up and re-approaching: time it from the previous dump
+        self._cycles_left = 0
+        self._failed_action(f'cycle {c["cycle"]} discharge', why)
+        self._history.append(['cycle', 'failed', c['result']])
+        self._start_leg(State.RETURN)
+
+    def _start_discharge(self):
+        self._dis = {'phase': 'open', 't0': self._now_s(), 'set': 0.0, 'before': self._material.in_container_m3,
+                     'in0': self._material.deposited_in_target_m3, 'out0': self._material.deposited_outside_target_m3,
+                     'sp0': self._material.spilled_total_m3, 'failure': None, 'best': 0.0, 't_best': self._now_s(),
+                     't_last': self._now_s(), 'result': None}
+        self._mech_active = True
+        self._set_state(State.DISCHARGE, f'cycle {self._cycle["cycle"]}: {self._dis["before"] * 1e3:.2f} L on board')
+
+    def _handle_discharge(self):
+        d, g, m = self._dis, self.get_parameter, self._material
+        now = self._now_s()
+        dt, d['t_last'] = now - d['t_last'], now
+        phase_t = now - d['t0']
+
+        def go(phase, failure=None):
+            d['phase'], d['t0'] = phase, now
+            if failure and d['failure'] is None:
+                d['failure'] = failure
+                self._failed_action(f'cycle {self._cycle["cycle"]} discharge', failure)
+                self.get_logger().warn(f'Discharge: {failure}')
+
+        if not self._mech_present():
+            return self._arm_fault('discharge', 'error:gate/plate joints not on /joint_states')
+        plate = self._joint_pos['pusher_joint']
+        if d['phase'] == 'open':
+            self._mech_cmd('gate_joint', g('container.gate_open').value)
+            if self._gate_open():
+                m.discharge_start(f'cycle{self._cycle["cycle"]}')
+                return go('push')
+            if phase_t > g('container.gate_timeout_sec').value:
+                return go('close', f'gate did not open (measured {self._joint_pos["gate_joint"]:.2f} rad)')
+            return
+        if d['phase'] == 'push':
+            gate_ok = self._gate_open()
+            pose, drop = self._drop_point()
+            if drop is not None:
+                m.discharge_update(gate_ok, plate, drop, t=self._mission_elapsed())
+            stroke = g('container.pusher_stroke').value
+            if not gate_ok:          # interlock: never push against a gate not measured open
+                self._mech_cmd('gate_joint', g('container.gate_open').value)
+                if phase_t > g('container.pusher_timeout_sec').value:
+                    return go('retract', 'gate not open during the push '
+                                         f'(measured {self._joint_pos["gate_joint"]:.2f} rad)')
+                return
+            if d['set'] - plate <= g('container.pusher_lag_max').value:
+                d['set'] = min(stroke, d['set'] + g('container.pusher_speed').value * dt)
+            self._mech_cmd('pusher_joint', d['set'])
+            if plate > d['best'] + 0.001:
+                d['best'], d['t_best'] = plate, now
+            if d['set'] >= stroke and plate >= stroke - g('container.pusher_tolerance').value:
+                # end of stroke: dwell so the measured travel settles (what is booked)
+                d.setdefault('t_end', now)
+                if now - d['t_end'] >= g('container.pusher_dwell_sec').value:
+                    return go('retract')
+                return
+            if now - d['t_best'] > g('container.pusher_stall_sec').value:
+                return go('retract', f'plate stalled at {plate:.3f} m of {stroke:.2f} m')
+            if phase_t > g('container.pusher_timeout_sec').value:
+                return go('retract', f'plate stroke timed out at {plate:.3f} m')
+            return
+        if d['phase'] == 'retract':
+            self._mech_cmd('pusher_joint', 0.0)
+            if self._plate_home():
+                return go('close')
+            if phase_t > g('container.pusher_timeout_sec').value:
+                return self._arm_fault('discharge', f'error:plate did not return home ({plate:.3f} m): '
+                                                    'gate cannot close')
+            return
+        if d['phase'] == 'close':
+            if not self._plate_home():                 # interlock: plate first
+                self._mech_cmd('pusher_joint', 0.0)
+                return
+            self._mech_cmd('gate_joint', 0.0)
+            if self._gate_closed():
+                d['result'] = m.discharge_end()
+                self._mech_active = False
+                self._set_state(State.VERIFY_DELIVERY)
+                return self._verify_delivery()
+            if phase_t > g('container.gate_timeout_sec').value:
+                return self._arm_fault('discharge',
+                                       f'error:gate did not close ({self._joint_pos["gate_joint"]:.2f} rad)')
+
+    def _dump_in_progress(self) -> bool:
+        return self._state in (State.DISCHARGE, State.VERIFY_DELIVERY)
+
+    def _handle_verify_delivery(self):
+        self._verify_delivery()
+
+    def _verify_delivery(self):
+        """Delivered + left in the container == container load before the discharge; then
+        the next cycle or the return."""
+        c, d, m = self._cycle, self._dis, self._material
+        res = d['result'] or {'out': 0.0}
+        in_t = m.deposited_in_target_m3 - d['in0']
+        out_t = m.deposited_outside_target_m3 - d['out0']
+        spilled = m.spilled_total_m3 - d['sp0']
+        if abs(d['before'] - (in_t + out_t + spilled + m.in_container_m3)) > 1e-9 or \
+                abs(res['out'] - (in_t + out_t + spilled)) > 1e-9:
+            return self._fail(f'delivery bookkeeping mismatch: before {d["before"] * 1e3:.4f} L, in target '
+                              f'{in_t * 1e3:.4f}, outside {out_t * 1e3:.4f}, spilled {spilled * 1e3:.4f}, '
+                              f'left {m.in_container_m3 * 1e3:.4f}')
+        c['delivered_in_target_l'] = round(in_t * 1e3, 4)
+        c['delivered_outside_l'] = round((out_t + spilled) * 1e3, 4)
+        c['container_left_l'] = round(m.in_container_m3 * 1e3, 4)
+        c['in_target'] = in_t > mm.MaterialModel.EPS
+        c['ok'] = c['in_target'] and d['failure'] is None
+        c['t_end'] = round(self._mission_elapsed(), 1)
+        c['result'] = ('ok: delivered in the berm target' if c['ok'] else
+                       f'failed: {d["failure"]}' if d['failure'] else 'delivered OUTSIDE the berm target')
+        txt = (f'{in_t * 1e3:.3f} L in the target, {(out_t + spilled) * 1e3:.3f} L outside, '
+               f'{m.in_container_m3 * 1e3:.3f} L left in the container')
+        self.get_logger().info(f'Cycle {c["cycle"]}: delivery verified: {txt} (SIMULATED estimate); {c["result"]}.')
+        self._history.append(['discharge', 'delivered', txt])
+        self._container_pub.publish(Float32(data=m.in_container_m3 * 1000.0))
+        self._end_cycle()
+
+    def _end_cycle(self):
+        c = self._cycle
+        # a later cycle also pays for driving back: time it from the previous cycle's end
         prev = [x['t_end'] for x in self._cycles[:-1] if 't_end' in x]
         c['duration_sec'] = round(c['t_end'] - (prev[-1] if prev else c['t_start']), 1)
         if not c['ok']:
@@ -1001,15 +1603,15 @@ class MissionStateMachine(Node):
             return self._start_leg(State.RETURN)
         durations = [x['duration_sec'] for x in self._cycles if x.get('ok')]
         estimate = max(durations + [0.0])
-        if len(self._cycles) == 1:     # the first cycle had no back-up/realign; allow for it
+        if len(self._cycles) == 1:     # the first cycle had no drive back; allow for it
             estimate = max(estimate, self.get_parameter('mission.first_cycle_estimate_sec').value)
         self._rot_at_cycle_end.append(self._rot_since_fix)
         k = self.get_parameter('mission.drift_per_rad').value
-        # rotation per cycle, dump to dump; the first cycle (which also crossed the obstacle
-        # zone) only from its arrival in the excavation zone, + 1 rad for aligning/backing up
+        # rotation per cycle, end to end; the first cycle (which also crossed the obstacle
+        # zone) only from its arrival in the excavation zone, + pi for turning back to dig
         rot_cycles = [b - a for a, b in zip(self._rot_at_cycle_end, self._rot_at_cycle_end[1:]) if b >= a]
         if not rot_cycles and self._rot_since_fix >= c.get('rot_start', 0.0):
-            rot_cycles = [self._rot_since_fix - c.get('rot_start', 0.0) + 1.0]
+            rot_cycles = [self._rot_since_fix - c.get('rot_start', 0.0) + math.pi]
         per_cycle = k * max(rot_cycles) if rot_cycles else 0.0
         c['drift_estimate_m'] = round(self._drift_estimate(), 3)
         more, why = ml.another_cycle(len(self._cycles), self._max_cycles, self._mission_elapsed(),
@@ -1040,7 +1642,9 @@ class MissionStateMachine(Node):
             f'RUN SUMMARY ({self._state.value}): {s["run_time_sec"]:.0f} s of {s["time_budget_sec"]:.0f} s; '
             f'cycles ok {s["cycles_ok"]}/{s["cycles_started"]}; SIMULATED sand: collected {m["collected_l"]:.2f} L, '
             f'in berm target {m["deposited_in_target_l"]:.2f} L, outside {m["deposited_outside_target_l"]:.2f} L, '
-            f'left in bucket {m["in_bucket_l"]:.2f} L; BCP-mass estimate {s["bcp_mass_estimate"]}; '
+            f'spilled {m["spilled_total_l"]:.2f} L, left in bucket {m["in_bucket_l"]:.2f} L / container '
+            f'{m["in_container_l"]:.2f} L (conservation {"ok" if m["conservation_ok"] else "VIOLATED"}); '
+            f'BCP-mass estimate {s["bcp_mass_estimate"]}; '
             f'failed actions {len(s["failed_actions"])}')
         self._publish_status('final summary')
 
@@ -1051,6 +1655,13 @@ class MissionStateMachine(Node):
 
     def _handle_failed(self):
         self._cmd_vel_pub.publish(Twist())
+        self._log_summary()
+
+    def _handle_stopped(self):
+        # zero velocity for a few seconds (covers Nav2's controller and smoother still
+        # publishing after the cancel), then stay silent so judges' teleop is not fought
+        if self._elapsed() <= self.get_parameter('stop_zero_cmd_sec').value:
+            self._cmd_vel_pub.publish(Twist())
         self._log_summary()
 
 

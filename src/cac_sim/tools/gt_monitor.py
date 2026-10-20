@@ -12,18 +12,20 @@ every 0.5 s records: ground-truth pose, localized pose (TF
 map->base_footprint), localization error, minimum footprint distance to each
 wall and every boulder, overlap of the footprint/wheels with crater bowls, and
 the mission state. Writes <out>.csv and <out>_summary.json, and stops early
-when the mission reaches COMPLETE or FAILED (after --linger seconds).
+when the mission reaches COMPLETE, FAILED or STOPPED (after --linger seconds).
 
 Leg verification: whenever the mission reports a leg 'arrived' (from its own,
 localized pose), the GROUND-TRUTH pose at that moment is recorded and the leg's
 zone condition (mission_logic.zone_ok, same rules as the mission) is checked on
 it -- a COMPLETE mission whose legs did not really end where they claim fails.
 
-Material verification: every scoop/dump the mission CREDITS (material_model) is
-re-checked with the ground-truth rover pose: the bucket lip (its base_footprint
-offset, from the mission's TF at that moment) is placed on the Gazebo pose and must
-lie in the excavation zone (scoop) / in the berm target (dump credited in target).
-This checks localization, not sand: no sand moves in the simulation.
+Material verification: every scoop and rear-gate discharge the mission CREDITS
+(material_model) is re-checked with the ground-truth rover pose: the bucket lip (scoop:
+its base_footprint offset from the mission's TF) or the gate drop point (discharge: the
+URDF gate hinge minus mission.discharge_drop_offset, behind base_footprint) is placed on
+the Gazebo pose and must lie in the excavation zone (scoop) / in the berm target
+(discharge credited in target). Transfers and spills are on-board bookkeeping and are not
+re-checked. This checks localization, not sand: no sand moves in the simulation.
 
 Contact criteria (from the regenerated, identical seeded layout):
   wall contact     footprint corner within --contact-tol of an inner wall face
@@ -101,6 +103,13 @@ class Monitor(Node):
             self.mat = mm.MaterialModel(mm.MaterialParams.from_params(params))
         except (ImportError, KeyError):
             pass                 # older package without material accounting
+        self.drop_base_x = -0.45 - params['mission'].get('discharge_drop_offset', 0.05)
+        try:                     # gate hinge from the URDF (arm_geometry), when available
+            from cac_sim import arm_geometry as ag
+            self.drop_base_x = float(ag.load()[0].T('gate_link', {})[0, 3]) - \
+                params['mission'].get('discharge_drop_offset', 0.05)
+        except Exception:        # noqa: BLE001 -- keep the documented default
+            pass
         z = params['zones']
         self.zones = ml.Zones(tuple(z['starting_zone']), tuple(z['excavation_zone']), tuple(z['construction_zone']),
                               params['arena']['length'] / 2.0, params['arena']['width'] / 2.0)
@@ -136,12 +145,14 @@ class Monitor(Node):
         self.seen_history = len(hist)
         for ev in (self.status.get('summary') or {}).get('material_events', []):
             key = (ev.get('kind'), ev.get('id'))
-            if not ev.get('accepted') or key in self.seen_events or self.mat is None:
+            if not ev.get('accepted') or key in self.seen_events or self.mat is None \
+                    or ev.get('kind') not in ('scoop', 'discharge'):
                 continue
             self.seen_events.add(key)
             rec = {'kind': ev['kind'], 'id': ev['id'], 'volume_l': ev.get('volume_l'),
                    't': round(time.time() - self.t0, 1), 'lip_claimed': ev.get('lip'), 'lip_gt': None, 'gt_ok': False}
-            lb, gt = ev.get('lip_base'), self.gt
+            lb = ev.get('lip_base') if ev['kind'] == 'scoop' else [self.drop_base_x, 0.0]
+            gt = self.gt
             if lb and gt is not None:
                 c, s_ = math.cos(gt[2]), math.sin(gt[2])
                 lx, ly = gt[0] + c * lb[0] - s_ * lb[1], gt[1] + s_ * lb[0] + c * lb[1]
@@ -172,6 +183,7 @@ class Monitor(Node):
             area_cells = math.pi * ob.radius ** 2 / 0.05 ** 2
             rep[ob.name] = round(min(1.0, n_in / area_cells), 2)
             used |= {k for k, (x, y) in enumerate(self.crater_cells) if math.hypot(x - ob.x, y - ob.y) <= ob.radius + 0.10}
+        self.false_cells = [[round(x, 3), round(y, 3)] for k, (x, y) in enumerate(self.crater_cells) if k not in used]
         return rep, len(self.crater_cells) - len(used)
 
     def gt_reader(self, proc):
@@ -223,7 +235,7 @@ class Monitor(Node):
                           'yaw_err': None if yerr is None else round(yerr, 1),
                           'wall_dist': round(wall, 3), 'boulder_dist': round(boulder, 3),
                           'crater_wheels': crater_wheels})
-        if self.state in ('COMPLETE', 'FAILED') and self.end_at is None:
+        if self.state in ('COMPLETE', 'FAILED', 'STOPPED') and self.end_at is None:
             self.end_at = time.time() + self.args.linger
 
 
@@ -297,6 +309,7 @@ def main():
                                 for leg in ('excavation', 'construction', 'return'))
                             and all(x['gt_zone_ok'] for x in mon.legs),
         'crater_false_cells': false_cells,
+        'crater_false_cell_positions': getattr(mon, 'false_cells', []),
         'material_gt': mon.material_gt,
         'material_gt_verified': all(x['gt_ok'] for x in mon.material_gt) if mon.material_gt else None,
         'run_summary': {k: v for k, v in (mon.status.get('summary') or {}).items() if k != 'material_events'},

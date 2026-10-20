@@ -200,28 +200,37 @@ def test_turn_in_place_safe():
     assert ml.turn_in_place_safe(g, (0.0, 0.0, 0.0), -0.3, FP, 0.06)
 
 
-def test_reverse_distance_between_cycles():
+def test_direct_drives_between_the_excavation_and_discharge_poses():
+    """The discharge pose faces away from the berm (rear gate over it), 1.15 m east of the
+    excavation pose, which faces the other way: each is straight ahead of the other."""
     exc, con = GOALS['excavation_approach'], GOALS['construction_approach']
-    d = ml.reverse_distance(con, exc)
-    assert d is not None and math.isclose(d, exc[0] - con[0])          # straight back, negative
-    # typical arrival errors are still accepted
-    assert ml.reverse_distance((con[0] - 0.15, 0.12, 0.25), exc) is not None
-    # goal ahead, too far sideways, or heading too different: leave it to Nav2
-    assert ml.reverse_distance(exc, con) is None
-    assert ml.reverse_distance((con[0], 0.5, 0.0), exc) is None
-    assert ml.reverse_distance((con[0], 0.0, 0.8), exc) is None
-    assert ml.reverse_distance((exc[0] + 0.02, 0.0, 0.0), exc) is None   # already there
+    assert math.isclose(abs(ml.angle_diff(exc[2], con[2])), math.pi, abs_tol=1e-6)
+    assert math.isclose(ml.forward_distance(exc, con), con[0] - exc[0])      # dig -> discharge position
+    assert math.isclose(ml.forward_distance(con, exc), con[0] - exc[0])      # discharge -> dig position
+    # turned to face away first, the discharge pose is straight behind: back up
+    assert math.isclose(ml.reverse_distance((exc[0], exc[1], con[2]), con, max_dist=1.5), exc[0] - con[0])
+    # typical arrival errors are still accepted; too far sideways or behind is not
+    assert ml.forward_distance((exc[0] - 0.15, 0.08, -0.1), con) is not None
+    assert ml.forward_distance((exc[0] - 0.15, 0.12, 0.2), con) is None     # 0.38 m sideways at the goal: Nav2
+    assert ml.forward_distance((exc[0], 0.5, 0.0), con) is None
+    assert ml.forward_distance(con, (con[0] - 0.02, 0.0, 0.0)) is None      # already there
+    assert ml.forward_distance((exc[0], 0.0, math.pi), con) is None          # goal behind
+    assert ml.reverse_distance(exc, con) is None                             # goal ahead
 
 
 def test_straight_drive_safe():
     g = _boundary_grid([(1.0, 0.0, 0.05)])           # lethal disc 1 m ahead of the origin
     assert ml.straight_drive_safe(g, (0.0, 0.0, 0.0), -0.8, FP, 0.06)       # backing away
     assert not ml.straight_drive_safe(g, (0.0, 0.0, 0.0), 0.5, FP, 0.06)    # front reaches the disc
-    # the real between-cycle move: construction goal -> excavation goal, clear arena
+    # the real moves, clear arena: discharge pose -> excavation pose forward, and back
     con, exc = GOALS['construction_approach'], GOALS['excavation_approach']
-    assert ml.straight_drive_safe(_boundary_grid(), con, exc[0] - con[0], FP, 0.06)
-    # an excavation-zone boulder behind the rover blocks it
-    assert not ml.straight_drive_safe(_boundary_grid([(2.35 - 0.6, 0.0, 0.15)]), con, exc[0] - con[0], FP, 0.06)
+    d = con[0] - exc[0]
+    assert ml.straight_drive_safe(_boundary_grid(), con, d, FP, 0.06)
+    assert ml.straight_drive_safe(_boundary_grid(), exc, d, FP, 0.06)
+    # turning in place at the discharge pose stays off the east wall band
+    assert ml.turn_in_place_safe(_boundary_grid(), con, 0.0, FP, 0.06)
+    # an excavation-zone boulder between the poses blocks it
+    assert not ml.straight_drive_safe(_boundary_grid([(2.35 + 0.66 + 0.4, 0.0, 0.15)]), exc, d, FP, 0.06)
 
 
 def test_another_cycle_is_bounded_by_count_and_time():
@@ -274,13 +283,42 @@ def test_another_cycle_stops_on_the_drift_estimate():
                             drift_max=0.25)[0]
 
 
-def test_construction_goal_margin_survives_nav2_tolerance_and_localization_error():
-    # Nav2 stops up to 0.20 m short; localization x error reached 0.14 m (E4 seed 9: the
-    # front was believed 0.14 m across x = 3.5 but was 0.3 cm short). The goal must leave
-    # the zone crossing true with that error, and the pour (lip 0.91 m ahead) on the berm target.
-    gx = GOALS['construction_approach'][0]
-    berm, r = P['zones']['berm_target'][0], 0.4
-    for stop in (gx, gx - 0.20):
-        assert ml.zone_ok('construction', (stop - 0.14, 0.0, 0.0), FP, Z, cross_margin=0.10)
-        assert abs(stop + 0.91 - berm) <= r - 0.15            # pour inside the target with 0.15 m to spare
-        assert ml.zone_ok('construction', (stop, 0.0, 0.0), FP, Z)   # and off the east wall
+def test_discharge_pose_margin_survives_nav2_tolerance_and_localization_error():
+    """Nav2 may stop anywhere within 0.20 m; localization x error reached 0.14 m (E4). At the
+    discharge pose the zone crossing must hold with that error, the rover must stay off the
+    east wall, and the gate drop point (hinge x -0.45 + 5 cm, rear) must stay >= the
+    discharge margin inside the (ASSUMED) berm target."""
+    gx, gy, gyaw = GOALS['construction_approach']
+    m = P['mission']
+    (tx, ty), (sx, sy) = P['zones']['berm_target'], P['zones']['berm_target_size']
+    for dx in (-0.20, 0.0, 0.20):
+        pose = (gx + dx, gy, gyaw)
+        for err in (-0.14, 0.14):
+            assert ml.zone_ok('construction', (pose[0] + err, gy, gyaw), FP, Z, cross_margin=0.10 - 0.14 * (err > 0))
+        assert ml.zone_ok('construction', pose, FP, Z, cross_margin=m['zone_cross_margin'])
+        drop = ml.gate_drop_point(pose, -0.45, m['discharge_drop_offset'])
+        assert min(sx / 2 - abs(drop[0] - tx), sy / 2 - abs(drop[1] - ty)) >= m['discharge_margin']
+    assert ml.gate_drop_point((gx, gy, gyaw), -0.45, 0.05) == (tx, ty) or \
+        math.dist(ml.gate_drop_point((gx, gy, gyaw), -0.45, 0.05), (tx, ty)) < 1e-6
+
+
+def test_another_scoop_policy():
+    args = dict(container_room_m3=20e-3, scoop_m3=0.35e-3, cycles_done=0, mission_elapsed=200.0, budget=600.0,
+                scoop_estimate=50.0, cycle_estimate=90.0, return_reserve=150.0)
+    assert ml.another_scoop(1, 2, **args)[0]                       # 200 + 50 + 2 x 90 + 150 = 580
+    ok, why = ml.another_scoop(2, 2, **args)
+    assert not ok and '2/2' in why
+    ok, why = ml.another_scoop(1, 2, **dict(args, mission_elapsed=250.0))
+    assert not ok and 'time' in why                                # would cost the second cycle
+    assert ml.another_scoop(1, 2, **dict(args, mission_elapsed=250.0, cycles_done=1))[0]
+    ok, why = ml.another_scoop(1, 2, **dict(args, container_room_m3=0.2e-3))
+    assert not ok and 'room' in why
+
+
+def test_discharge_correction():
+    tgt, size, margin = (4.0, 0.0), (0.9, 1.25), 0.10
+    assert ml.discharge_correction((3.5, 0.0, math.pi), (4.0, 0.0), tgt, size, margin) == 0.0
+    d = ml.discharge_correction((3.1, 0.0, math.pi), (3.6, 0.0), tgt, size, margin, max_drive=0.5)
+    assert math.isclose(d, -0.4)                                   # back up 0.4 m: drop to the centre
+    assert ml.discharge_correction((3.1, 0.0, math.pi), (3.6, 0.0), tgt, size, margin, max_drive=0.3) is None
+    assert ml.discharge_correction((3.5, 1.2, math.pi), (4.0, 1.2), tgt, size, margin) is None   # sideways

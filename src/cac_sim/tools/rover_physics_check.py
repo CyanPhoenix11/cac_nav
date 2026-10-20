@@ -155,12 +155,16 @@ def main():
     from ament_index_python.packages import get_package_share_directory
     with open(get_package_share_directory('cac_sim') + '/config/arm_params.yaml') as f:
         ap_ = yaml.safe_load(f)['/**']['ros__parameters']['arm']
-    dig_seq = [ap_['dig_sequence'][k:k + 3] for k in range(0, len(ap_['dig_sequence']), 3)]
-    dump_seq = [ap_['dump_sequence'][k:k + 3] for k in range(0, len(ap_['dump_sequence']), 3)]
+    def seq(key):
+        return [ap_[key][k:k + 3] for k in range(0, len(ap_[key]), 3)]
+    dig_seq, lift = seq('dig_sequence'), seq('transfer_sequence')
     poses = {'stow': list(ap_['stow']), 'carry': dig_seq[0], 'dig': dig_seq[1], 'scoop': dig_seq[2],
-             'pour': dump_seq[1]}
+             'pour': seq('pour_sequence')[0], **{f'W{k + 1}': q for k, q in enumerate(lift)}}
+    # through the validated transfer path, never straight between distant poses: these are
+    # raw per-joint commands, and a direct jump can swing the bucket through the rover
+    lift_names = [f'W{k + 1}' for k in range(len(lift))]
     arm = []
-    for name in ('carry', 'dig', 'scoop', 'carry', 'stow', 'carry', 'pour', 'carry', 'stow'):
+    for name in ['carry', 'dig', 'scoop', 'carry'] + lift_names + ['pour'] + lift_names[::-1] + ['carry', 'stow']:
         q = poses[name]
         tilt = 0.0
         end = time.time() + 6.0

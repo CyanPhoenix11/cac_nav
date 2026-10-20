@@ -14,6 +14,13 @@ def det():
     rclpy.init()
     node = CraterDetector()
     yield node
+    # stop the tf listener's spin thread while rclpy is still up; otherwise its finalizer
+    # runs whenever the node is garbage-collected -- at interpreter exit, after shutdown,
+    # it prints an InvalidHandle traceback
+    tl = node._tf_listener
+    tl.executor.shutdown()
+    tl.dedicated_listener_thread.join()
+    del tl.dedicated_listener_thread
     node.destroy_node()
     rclpy.shutdown()
 

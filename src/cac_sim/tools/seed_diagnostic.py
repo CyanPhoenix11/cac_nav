@@ -142,7 +142,7 @@ class Diag(Node):
     def on_state(self, m):
         if m.data != self.state:
             self.state = m.data
-            if m.data in ('COMPLETE', 'FAILED') and self.end_at is None:
+            if m.data in ('COMPLETE', 'FAILED', 'STOPPED') and self.end_at is None:
                 self.end_at = time.time() + self.args.linger
 
     def on_status(self, m):

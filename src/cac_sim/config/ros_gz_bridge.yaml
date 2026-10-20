@@ -73,3 +73,15 @@
   ros_type_name: std_msgs/msg/Float64
   gz_type_name: gz.msgs.Double
   direction: ROS_TO_GZ
+
+# Container rear gate (radians, 0 = closed) and push plate (metres, 0 = home,
+# positive = toward the gate), JointPositionControllers in urdf/rover.urdf.xacro.
+- topic_name: /container/gate_joint/cmd
+  ros_type_name: std_msgs/msg/Float64
+  gz_type_name: gz.msgs.Double
+  direction: ROS_TO_GZ
+
+- topic_name: /container/pusher_joint/cmd
+  ros_type_name: std_msgs/msg/Float64
+  gz_type_name: gz.msgs.Double
+  direction: ROS_TO_GZ
