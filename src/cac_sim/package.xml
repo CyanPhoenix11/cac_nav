@@ -41,6 +41,9 @@
   <exec_depend>action_msgs</exec_depend>
   <exec_depend>lifecycle_msgs</exec_depend>
   <exec_depend>rviz2</exec_depend>
+  <!-- optional: localization:=slam_toolbox, and the model viewer's GUI sliders -->
+  <exec_depend>slam_toolbox</exec_depend>
+  <exec_depend>joint_state_publisher_gui</exec_depend>
 
   <test_depend>ament_copyright</test_depend>
   <test_depend>ament_flake8</test_depend>
@@ -49,5 +52,8 @@
 
   <export>
     <build_type>ament_python</build_type>
+    <!-- ros_gz_sim's gz_sim.launch.py adds this to GZ_SIM_RESOURCE_PATH, so Gazebo can
+         resolve package://cac_sim/meshes/... (the CAC_Bot CAD meshes) -->
+    <gazebo_ros gazebo_model_path="${prefix}/../"/>
   </export>
 </package>

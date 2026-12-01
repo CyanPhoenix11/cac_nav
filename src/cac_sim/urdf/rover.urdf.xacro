@@ -28,7 +28,17 @@
       arm.xacro               boom / stick / bucket
       sensors.xacro           lidar, imu, rgbd_camera
       gazebo_plugins.xacro    DiffDrive, JointStatePublisher, arm/gate/plate JointPositionControllers
+
+    Arguments:
+      sim:=true|false          false omits the Gazebo systems (drive, joint states, joint
+                               controllers) for the hardware launch. The <gazebo> sensor,
+                               friction and spring blocks inside the part macros stay;
+                               robot_state_publisher ignores them.
+      ros2_control:=<path>     optional xacro file with a <ros2_control> block to merge
+                               (supplied by the hardware team, docs/hardware_interfaces.md)
   -->
+  <xacro:arg name="sim" default="true"/>
+  <xacro:arg name="ros2_control" default=""/>
   <xacro:include filename="rover_properties.xacro"/>
   <xacro:include filename="rover_macros.xacro"/>
   <xacro:include filename="chassis.xacro"/>
@@ -47,6 +57,7 @@
   <xacro:imu         parent="base_link" xyz="${imu_mount_xyz}"    rpy="${imu_mount_rpy}"/>
   <xacro:rgbd_camera parent="base_link" xyz="${camera_mount_xyz}" rpy="${camera_mount_rpy}"/>
 
+  <xacro:if value="$(arg sim)">
   <xacro:skid_steer_drive left_front="front_left_wheel_joint"   left_rear="rear_left_wheel_joint"
                           right_front="front_right_wheel_joint" right_rear="rear_right_wheel_joint"/>
   <xacro:joint_state_publisher/>
@@ -60,4 +71,9 @@
        2026-10-19; test_container.py reproduces it). The simulated plate carries no static
        load (no sand moves), so P-D tracks to zero error. -->
   <xacro:position_controller joint="pusher_joint" group="container" p="400" i="0" d="30" effort="${pusher_effort}" i_lim="0"/>
+  </xacro:if>
+
+  <xacro:if value="${'$(arg ros2_control)' != ''}">
+    <xacro:include filename="$(arg ros2_control)"/>
+  </xacro:if>
 </robot>

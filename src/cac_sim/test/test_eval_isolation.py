@@ -47,6 +47,26 @@ def test_ground_truth_node_only_launched_for_evaluation():
 
 
 def test_mission_node_gets_no_seed_or_spawn_pose():
-    src = open(os.path.join(ROOT, 'launch', 'cac_sim.launch.py')).read()
-    m = re.search(r"mission_state_machine = Node\((.*?)\n    \)", src, re.S)
-    assert m and 'seed' not in m.group(1) and 'robot_x' not in m.group(1) and 'layout' not in m.group(1)
+    # the node is built in cac_sim/bringup.py (shared by the sim and hardware launches)
+    import inspect
+    from cac_sim import bringup
+    assert list(inspect.signature(bringup.mission_node).parameters) == \
+        ['pkg_share', 'arena_yaml', 'autonomy', 'use_sim_time']
+    body = inspect.getsource(bringup.mission_node)
+    assert "executable='mission_state_machine'" in body
+    for launch_file in ('cac_sim.launch.py', 'cac_hardware.launch.py'):
+        src = open(os.path.join(ROOT, 'launch', launch_file)).read()
+        calls = re.findall(r"bringup\.mission_node\((.*?)\)", src, re.S)
+        assert calls, launch_file
+        for args in calls:
+            assert 'seed' not in args and 'robot_x' not in args and 'layout' not in args
+        assert "Node(\n        package='cac_sim', executable='mission_state_machine'" not in src
+
+
+def test_hardware_launch_has_no_simulation_or_ground_truth():
+    tree = ast.parse(open(os.path.join(ROOT, 'launch', 'cac_hardware.launch.py')).read())
+    tree.body = tree.body[1:] if ast.get_docstring(tree) else tree.body   # prose may name them
+    code = ast.unparse(tree)
+    for word in ('obstacle_spawner', 'ros_gz_sim', 'ros_gz_bridge', 'gz_sim', 'arena_layout',
+                 'material_visualizer', 'use_sim_time=True'):
+        assert word not in code, word

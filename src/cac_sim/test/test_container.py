@@ -17,6 +17,7 @@ import yaml
 
 from cac_sim import arena_layout
 from cac_sim import arm_geometry as ag
+from cac_sim import bringup
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')
 P = arena_layout.load_params(os.path.join(ROOT, 'config', 'arena_params.yaml'))
@@ -107,8 +108,8 @@ def test_controllers_and_bridge_cover_the_mechanisms(urdf_xml):
     assert topics['pusher_joint'] == '/container/pusher_joint/cmd'
     for j in ag.ARM_JOINTS:
         assert topics[j] == f'/arm/{j}/cmd'
-    with open(os.path.join(ROOT, 'config', 'ros_gz_bridge.yaml')) as f:
-        bridged = {b['topic_name']: b for b in yaml.safe_load(f)}
+    # what the simulation launch bridges: shared topics + the rover's actuators
+    bridged = {b['topic_name']: b for b in bringup.bridge_entries(ROOT, bringup.robot_config(ROOT, 'rover'))}
     for t in topics.values():
         assert t in bridged and bridged[t]['direction'] == 'ROS_TO_GZ' and bridged[t]['gz_type_name'] == 'gz.msgs.Double'
     src = open(os.path.join(ROOT, 'cac_sim', 'mission_state_machine.py')).read()

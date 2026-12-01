@@ -30,9 +30,9 @@
 
   <!-- Position control for one joint: a PID on joint effort (force for the prismatic
        push plate) tracking the position published on /<group>/<joint>/cmd
-       (gz.msgs.Double, bridged from std_msgs/Float64). Holds 0 (stowed / closed /
-       home) from spawn. -->
-  <xacro:macro name="position_controller" params="joint group p i d effort i_lim">
+       (gz.msgs.Double, bridged from std_msgs/Float64). Holds `initial` (default 0:
+       stowed / closed / home) from spawn. -->
+  <xacro:macro name="position_controller" params="joint group p i d effort i_lim initial:=0.0">
     <gazebo>
       <plugin filename="gz-sim-joint-position-controller-system" name="gz::sim::systems::JointPositionController">
         <joint_name>${joint}</joint_name>
@@ -44,7 +44,7 @@
         <i_min>${-i_lim}</i_min>
         <cmd_max>${effort}</cmd_max>
         <cmd_min>${-effort}</cmd_min>
-        <initial_position>0.0</initial_position>
+        <initial_position>${initial}</initial_position>
       </plugin>
     </gazebo>
   </xacro:macro>

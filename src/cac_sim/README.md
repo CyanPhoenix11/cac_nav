@@ -39,10 +39,12 @@ ros2 launch cac_sim cac_sim.launch.py seed:=6                      # GUI + RViz
 ros2 launch cac_sim cac_sim.launch.py seed:=6 headless:=true use_rviz:=false   # server only
 ros2 launch cac_sim cac_sim.launch.py autonomy:=false              # no mission (teleop/tests)
 ros2 launch cac_sim cac_sim.launch.py randomize:=false             # empty arena, fixed start
+ros2 launch cac_sim cac_sim.launch.py robot:=cac_bot               # team CAD model (drive/nav only)
 ```
 
 | Argument | Default | Meaning |
 |---|---|---|
+| `robot` | rover | Model from `config/robots.yaml`. `rover`: the design the mission is validated on. `cac_bot`: the team's CAD model (`CAC_Bot.zip`); it drives and navigates, but the mission node is not started (no dig/dump workflow for its 1-DOF arm yet). In its place `marker_search` runs the mission's LOCALIZE step (turn in place until the start-zone markers give `map -> odom`, ~10 s), then exits; with `autonomy:=false` nothing turns the robot and the map frame appears only once the camera sees the markers. |
 | `seed` | 42 | Seeds the start pose and the obstacle layout (fully reproducible). |
 | `randomize` | true | `false`: no obstacles, fixed start pose. |
 | `autonomy` | true | `false`: the mission state machine idles. |
@@ -78,6 +80,33 @@ Each run prints the generated layout, e.g.
 ```
 
 `ros2 run cac_sim obstacle_spawner --print 1 2 3` prints layouts without starting anything.
+
+### Launch architecture: simulation vs hardware
+
+| Entry point | Starts | Use |
+|---|---|---|
+| `launch/cac_sim.launch.py` | world generation, Gazebo, spawn, ros_gz_bridge, (eval) ground truth, material visualizer, plus the shared stack on sim time | simulation team, validation suites |
+| `launch/cac_hardware.launch.py` | the shared stack on wall-clock time, plus an optional team driver launch file and an optional `<ros2_control>` block. No Gazebo. | SLAM / hardware teams on the physical robot |
+| `launch/robot_description.launch.py` | robot_state_publisher, joint sliders, RViz | checking a model's frames and joints |
+
+The shared stack is built in `cac_sim/bringup.py`: robot description (xacro `sim:=true|false`),
+localization (EKF + `markers` / `slam_toolbox` / `external`), navigation (wall filter,
+boundary, crater detector, perception, Nav2) and the mission node. Per-robot settings
+(xacro file, Nav2 footprint, actuator topics, mission support) live in `config/robots.yaml`.
+`config/ros_gz_bridge.yaml` now holds only the shared topics; the launch appends the robot's
+actuator topics and writes the merged file to the run directory.
+
+```bash
+ros2 launch cac_sim cac_hardware.launch.py                                   # description + EKF + markers
+ros2 launch cac_sim cac_hardware.launch.py localization:=slam_toolbox use_rviz:=true
+ros2 launch cac_sim cac_hardware.launch.py drivers_launch:=/abs/team_drivers.launch.py navigation:=true
+ros2 launch cac_sim robot_description.launch.py robot:=cac_bot
+```
+
+The topics, frames and units the drivers must provide are in `docs/hardware_interfaces.md`.
+The CAD-model adaptation, the rule-change review and the communication-format audit are in
+`docs/urdf_launch_comm_audit_2026-11-04.md`. The hardware launch has only been checked
+without hardware (graph, parameters, no Gazebo); nothing has run on the physical robot.
 
 ---
 
@@ -771,7 +800,7 @@ From `CAC_2027_Rulebook.pdf`:
   rocker, not a rocker-bogie.
 - **Gazebo GUI:** in one launch with the GUI the server never advertised its
   services; server-only (`headless:=true`) runs were reliable. See Validation status.
-- `slam_toolbox_params.yaml` is kept for reference but SLAM is no longer launched.
+- `slam_toolbox_params.yaml` is not used by the simulation; the hardware launch can start it (`localization:=slam_toolbox`) for SLAM-team experiments.
 
 ---
 

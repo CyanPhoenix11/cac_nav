@@ -42,6 +42,7 @@ setup(
             'perception_node = cac_sim.perception_node:main',
             'mission_state_machine = cac_sim.mission_state_machine:main',
             'marker_localizer = cac_sim.marker_localizer:main',
+            'marker_search = cac_sim.marker_search:main',
             'wall_filter = cac_sim.wall_filter:main',
             'arena_boundary_publisher = cac_sim.arena_boundary_publisher:main',
             'crater_detector = cac_sim.crater_detector:main',

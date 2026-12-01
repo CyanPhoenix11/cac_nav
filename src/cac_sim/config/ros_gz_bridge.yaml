@@ -6,6 +6,11 @@
 # Gazebo's auto-generated per-entity scoped topic names.
 #
 # direction: GZ_TO_ROS | ROS_TO_GZ | BIDIRECTIONAL
+#
+# Shared by every robot model. The per-model actuator command topics (arm, gate,
+# push plate: std_msgs/Float64 -> gz.msgs.Double, ROS_TO_GZ) are listed under
+# `actuators` in config/robots.yaml; the simulation launch appends them to this list
+# and writes the merged file to the run directory (cac_sim/bringup.py).
 
 - topic_name: /clock
   ros_type_name: rosgraph_msgs/msg/Clock
@@ -56,32 +61,3 @@
   ros_type_name: sensor_msgs/msg/PointCloud2
   gz_type_name: gz.msgs.PointCloudPacked
   direction: GZ_TO_ROS
-
-# Excavator arm joint position commands (radians), consumed by the
-# JointPositionController plugins in urdf/gazebo_plugins.xacro.
-- topic_name: /arm/boom_joint/cmd
-  ros_type_name: std_msgs/msg/Float64
-  gz_type_name: gz.msgs.Double
-  direction: ROS_TO_GZ
-
-- topic_name: /arm/stick_joint/cmd
-  ros_type_name: std_msgs/msg/Float64
-  gz_type_name: gz.msgs.Double
-  direction: ROS_TO_GZ
-
-- topic_name: /arm/bucket_joint/cmd
-  ros_type_name: std_msgs/msg/Float64
-  gz_type_name: gz.msgs.Double
-  direction: ROS_TO_GZ
-
-# Container rear gate (radians, 0 = closed) and push plate (metres, 0 = home,
-# positive = toward the gate), JointPositionControllers in urdf/rover.urdf.xacro.
-- topic_name: /container/gate_joint/cmd
-  ros_type_name: std_msgs/msg/Float64
-  gz_type_name: gz.msgs.Double
-  direction: ROS_TO_GZ
-
-- topic_name: /container/pusher_joint/cmd
-  ros_type_name: std_msgs/msg/Float64
-  gz_type_name: gz.msgs.Double
-  direction: ROS_TO_GZ

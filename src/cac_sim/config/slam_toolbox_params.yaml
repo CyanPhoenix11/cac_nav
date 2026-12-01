@@ -1,4 +1,4 @@
-# NOT USED BY THE CURRENT LAUNCH. slam_toolbox was replaced by marker-based
+# NOT USED BY THE SIMULATION LAUNCH (hardware launch: localization:=slam_toolbox). slam_toolbox was replaced by marker-based
 # localization (cac_sim/marker_localizer.py): with arena-wall returns removed (the
 # rulebook forbids using the walls for mapping), a 2D LiDAR sees only three small
 # boulders - not enough for scan matching. Kept for reference / experiments.

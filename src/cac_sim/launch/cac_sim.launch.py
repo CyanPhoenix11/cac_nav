@@ -14,6 +14,13 @@ The spawn pose goes ONLY to Gazebo (`create`) and the layout generator -- never
 to the autonomy stack, which localizes itself from the markers. The obstacle
 ground-truth publisher (obstacle_spawner, RViz/evaluation only) starts only with
 eval:=true, so a production graph contains no oracle (test/test_eval_isolation.py).
+
+Only the simulation pieces live here (world generation, Gazebo, spawn, ros_gz_bridge,
+ground truth, material visualizer). The robot description, localization, navigation
+and mission nodes come from cac_sim/bringup.py, which launch/cac_hardware.launch.py
+uses for the physical robot. robot:=rover (default) is the model the mission is
+validated on; robot:=cac_bot is the team's CAD model (config/robots.yaml), which can
+drive and navigate but has no mission workflow yet.
 """
 import os
 import tempfile
@@ -23,11 +30,10 @@ from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction, SetEnvironmentVariable
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.substitutions import Command, LaunchConfiguration
+from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
-from launch_ros.parameter_descriptions import ParameterValue
 
-from cac_sim import arena_layout
+from cac_sim import arena_layout, bringup
 
 
 def _bool(context, name):
@@ -47,6 +53,8 @@ def launch_setup(context, *args, **kwargs):
     egl = _bool(context, 'egl')
     material_visual = _bool(context, 'material_visual')
     evaluation = _bool(context, 'eval')
+    robot = LaunchConfiguration('robot').perform(context)
+    robot_cfg = bringup.robot_config(pkg_share, robot)
     world_file = LaunchConfiguration('world').perform(context)
     run_dir = LaunchConfiguration('run_dir').perform(context) or os.path.join(
         tempfile.gettempdir(), 'cac_sim_runs', f'seed_{seed}')
@@ -57,19 +65,13 @@ def launch_setup(context, *args, **kwargs):
     fp = arena_layout.Footprint.from_params(params)
     xs = [c[0] for c in fp.corners(*layout.start)]
     ys = [c[1] for c in fp.corners(*layout.start)]
-    print(f'[cac_sim] seed={seed} randomize={randomize} run_dir={run_dir}\n'
+    print(f'[cac_sim] robot={robot} seed={seed} randomize={randomize} run_dir={run_dir}\n'
           f'[cac_sim] {arena_layout.describe(layout)}\n'
           f'[cac_sim] start footprint x=[{min(xs):.2f}, {max(xs):.2f}] y=[{min(ys):.2f}, {max(ys):.2f}]')
 
-    # Resolve the planner's lattice-primitive path for this install.
-    with open(f'{pkg_share}/config/nav2_params.yaml') as f:
-        nav2_text = f.read().replace('<NAV2_SMAC_SHARE>', get_package_share_directory('nav2_smac_planner')) \
-            .replace('<CAC_SIM_SHARE>', pkg_share)
-    nav2_params = os.path.join(run_dir, 'nav2_params.yaml')
-    with open(nav2_params, 'w') as f:
-        f.write(nav2_text)
-
-    robot_description = ParameterValue(Command(['xacro ', f'{pkg_share}/urdf/rover.urdf.xacro']), value_type=str)
+    nav2_params = bringup.nav2_params_file(pkg_share, robot_cfg, run_dir, use_sim_time=True)
+    bridge_config = bringup.bridge_config_file(pkg_share, robot_cfg, run_dir)
+    robot_description = bringup.robot_description(pkg_share, robot_cfg, sim=True)
 
     # headless:=true -> server only (no GUI client). Rendering sensors (camera,
     # gpu_lidar) still need a display; egl:=true adds --headless-rendering, which
@@ -80,18 +82,16 @@ def launch_setup(context, *args, **kwargs):
         launch_arguments={'gz_args': f'{world_path} {gz_flags}'}.items(),
     )
 
-    robot_state_publisher = Node(
-        package='robot_state_publisher', executable='robot_state_publisher',
-        parameters=[{'robot_description': robot_description, 'use_sim_time': True}],
-    )
+    robot_state_publisher = bringup.robot_state_publisher(robot_description, use_sim_time=True)
     spawn_robot = Node(
         package='ros_gz_sim', executable='create', output='screen',
         arguments=['-world', 'cac_arena', '-name', 'cac_rover', '-topic', 'robot_description',
-                   '-x', str(robot_x), '-y', str(robot_y), '-z', '0.03', '-Y', str(robot_yaw)],
+                   '-x', str(robot_x), '-y', str(robot_y), '-z', str(robot_cfg['spawn_z']),
+                   '-Y', str(robot_yaw)],
     )
     bridge = Node(
         package='ros_gz_bridge', executable='parameter_bridge', output='screen',
-        parameters=[{'config_file': f'{pkg_share}/config/ros_gz_bridge.yaml', 'use_sim_time': True}],
+        parameters=[{'config_file': bridge_config, 'use_sim_time': True}],
     )
     ground_truth = Node(
         package='cac_sim', executable='obstacle_spawner', output='screen',
@@ -99,49 +99,31 @@ def launch_setup(context, *args, **kwargs):
         parameters=[{'random_seed': seed, 'randomize': randomize, 'arena_params_file': arena_yaml,
                      'use_sim_time': True}],
     )
-    ekf_node = Node(
-        package='robot_localization', executable='ekf_node', name='ekf_filter_node',
-        parameters=[f'{pkg_share}/config/ekf.yaml'],
-    )
-    marker_localizer = Node(
-        package='cac_sim', executable='marker_localizer', output='screen',
-        parameters=[arena_yaml, {'use_sim_time': True}],
-    )
-    wall_filter = Node(
-        package='cac_sim', executable='wall_filter', output='screen',
-        parameters=[arena_yaml, {'use_sim_time': True}],
-    )
-    boundary = Node(
-        package='cac_sim', executable='arena_boundary_publisher', output='screen',
-        parameters=[arena_yaml, {'use_sim_time': True}],
-    )
-    crater_detector = Node(
-        package='cac_sim', executable='crater_detector', output='screen',
-        parameters=[{'use_sim_time': True}],
-    )
-    nav2 = IncludeLaunchDescription(
-        PythonLaunchDescriptionSource([get_package_share_directory('nav2_bringup'), '/launch/navigation_launch.py']),
-        launch_arguments={'use_sim_time': 'true', 'params_file': nav2_params, 'autostart': 'true'}.items(),
-    )
-    perception_node = Node(package='cac_sim', executable='perception_node', output='screen',
-                           parameters=[{'use_sim_time': True}])
-    mission_state_machine = Node(
-        package='cac_sim', executable='mission_state_machine', output='screen',
-        parameters=[arena_yaml, f'{pkg_share}/config/arm_params.yaml',
-                    {'autonomy': autonomy, 'use_sim_time': True}],
-    )
+    localization = bringup.localization_nodes(pkg_share, arena_yaml, use_sim_time=True, mode='markers')
+    navigation = bringup.navigation_nodes(pkg_share, arena_yaml, nav2_params, use_sim_time=True)
+    mission = []
+    if robot_cfg['mission']:
+        mission = [bringup.mission_node(pkg_share, arena_yaml, autonomy, use_sim_time=True)]
+    else:
+        # Without the mission node nothing performs its LOCALIZE turn, and map -> odom
+        # (marker_localizer) never appears when the robot spawns facing away from the
+        # start-zone markers. marker_search runs that same step and then exits.
+        if autonomy:
+            mission = [bringup.marker_search_node(use_sim_time=True)]
+        print(f'[cac_sim] robot={robot}: mission_state_machine NOT started. '
+              f'{robot_cfg.get("mission_note", "")} '
+              + ('marker_search turns the robot in place until the markers give the map frame; then '
+                 'drive with /cmd_vel or Nav2 goals.' if autonomy else
+                 'autonomy:=false: nothing turns the robot, so the map frame appears only once the camera '
+                 'sees the start-zone markers (drive with /cmd_vel).'))
     material_visualizer = Node(
         package='cac_sim', executable='material_visualizer', output='screen',
         condition=IfCondition(str(material_visual)),
         parameters=[{'world': 'cac_arena', 'use_sim_time': True}],
     )
-    rviz = Node(
-        package='rviz2', executable='rviz2', condition=IfCondition(str(use_rviz)),
-        arguments=['-d', f'{pkg_share}/rviz/cac_sim.rviz'], parameters=[{'use_sim_time': True}],
-    )
-    return [gz_sim, robot_state_publisher, spawn_robot, bridge, ground_truth, ekf_node,
-            marker_localizer, wall_filter, boundary, crater_detector, nav2, perception_node,
-            mission_state_machine, material_visualizer, rviz]
+    rviz = bringup.rviz_node(pkg_share, use_sim_time=True, condition=IfCondition(str(use_rviz)))
+    return [gz_sim, robot_state_publisher, spawn_robot, bridge, ground_truth, *localization, *navigation,
+            *mission, material_visualizer, rviz]
 
 
 def _localhost_env(context, *args, **kwargs):
@@ -161,6 +143,9 @@ def _localhost_env(context, *args, **kwargs):
 
 def generate_launch_description():
     return LaunchDescription([
+        DeclareLaunchArgument('robot', default_value='rover',
+                              description='Robot model from config/robots.yaml: rover (mission-validated) '
+                                          'or cac_bot (CAD model; drive/navigation only)'),
         DeclareLaunchArgument('seed', default_value='42',
                               description='RNG seed for the obstacle layout and the rover start pose'),
         DeclareLaunchArgument('randomize', default_value='true',
