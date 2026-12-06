@@ -154,6 +154,13 @@ def test_spin_recovery_no_faster_than_measured_no_slip_rate():
     assert b['max_rotational_vel'] <= 0.35 and b['min_rotational_vel'] < b['max_rotational_vel']
 
 
+def test_controller_turns_in_place_no_faster_than_measured_no_slip_rate():
+    # RPP's rotate-to-heading is an in-place turn too (docs ISS-07).
+    rpp = _nav2()['controller_server']['ros__parameters']['FollowPath']
+    assert rpp['use_rotate_to_heading'] and rpp['rotate_to_heading_angular_vel'] <= 0.35
+    assert rpp['max_angular_accel'] <= _nav2()['behavior_server']['ros__parameters']['rotational_acc_lim']
+
+
 def test_wall_margin_and_start_margin():
     nav = _nav2()['global_costmap']['global_costmap']['ros__parameters']
     band = PARAMS['localization']['keepout_band']

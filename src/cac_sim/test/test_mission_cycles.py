@@ -557,6 +557,199 @@ def test_direct_drives_between_the_excavation_and_discharge_poses(node):
     assert leg['phase'] == 'send' and node._history[-1][1] == 'direct_drive_skipped'
 
 
+class _Nav:
+    """navigate_to_pose client stub: records the goals sent."""
+    def __init__(self):
+        self.goals = []
+
+    def wait_for_server(self, timeout_sec=None):
+        return True
+
+    def send_goal_async(self, goal):
+        self.goals.append(goal)
+        return SimpleNamespace(add_done_callback=lambda cb: None)
+
+
+def _leg_world(node, lethal=()):
+    """Free costmap (map x -0.5..9.5, y -3..3) with lethal boxes [(x0, x1, y0, y1)], Nav2 active."""
+    res, w, h = 0.05, 200, 120
+    info = SimpleNamespace(resolution=res, width=w, height=h,
+                           origin=SimpleNamespace(position=SimpleNamespace(x=-0.5, y=-3.0)))
+    data = [0] * (w * h)
+    for x0, x1, y0, y1 in lethal:
+        for i in range(int((x0 + 0.5) / res), int((x1 + 0.5) / res)):
+            for j in range(int((y0 + 3.0) / res), int((y1 + 3.0) / res)):
+                data[j * w + i] = 100
+    node._costmap = SimpleNamespace(info=info, data=data)
+    node._nav_client = _Nav()
+    node._nav2_ready = lambda: True
+
+
+def _drive_leg(node, state, start, turn=True, until=None, steps=600, dt=0.1):
+    """Real leg logic from _start_leg(reverse_first=True): each tick runs _run_leg and then
+    moves the pose by the velocity the node published (turns stop if turn=False).
+    Returns (phases entered in order, leg succeeded)."""
+    from cac_sim.mission_state_machine import MissionStateMachine as M
+    node.pose = start
+    M._start_leg(node, state, reverse_first=True)
+    phases, ok = [node._leg['phase']], []
+    for _ in range(steps):
+        n_msgs = len(node._cmd_vel_pub.msgs)
+        M._run_leg(node, lambda: ok.append(True))
+        if node._leg['phase'] != phases[-1]:
+            phases.append(node._leg['phase'])
+        if ok or (until and until(node)):
+            break
+        tw = node._cmd_vel_pub.msgs[-1] if len(node._cmd_vel_pub.msgs) > n_msgs else None
+        x, y, yaw = node.pose
+        if tw is not None:
+            v, wz = tw.linear.x, (tw.angular.z if turn else 0.0)
+            node.pose = (x + v * dt * math.cos(yaw), y + v * dt * math.sin(yaw), yaw + wz * dt)
+        node._now += dt
+    return phases, bool(ok)
+
+
+@pytest.mark.parametrize('state,start,goal', [(State.TRAVEL_TO_CONSTRUCTION, EXC_POSE, DIS_POSE),
+                                              (State.TRAVEL_TO_EXCAVATION, DIS_POSE, EXC_POSE)])
+def test_forward_drive_then_final_turn_completes_the_leg_without_nav2(node, state, start, goal):
+    """Excavation <-> discharge pose: drive forward 1.15 m, turn in place 180 deg, and the
+    normal arrival + zone check accepts the leg -- no Nav2 goal sent (and none to cancel)."""
+    _leg_world(node)
+    phases, ok = _drive_leg(node, state, start)
+    assert ok, phases
+    assert phases == ['stow', 'reverse', 'final_turn', 'navigating']
+    assert node._nav_client.goals == []
+    assert node._leg['attempt'] == 0                   # a direct drive is not a Nav2 attempt
+    assert node.pose[0] == pytest.approx(goal[0], abs=0.03)
+    assert abs(math.remainder(node.pose[2] - goal[2], 2 * math.pi)) < math.radians(3.5)
+    steps = [h[1] for h in node._history if h[0] == node._leg['name']]
+    assert steps == ['forward', 'final_turn', 'arrived']
+
+
+def test_direct_drive_then_turn_not_clear_goes_to_nav2(node):
+    """A boulder beside the discharge pose: the forward drive is clear but the 180 deg turn
+    would sweep it, so the leg goes to Nav2 exactly as before (timing fields set by the send)."""
+    _leg_world(node, lethal=[(3.45, 3.55, 0.60, 0.70)])
+    phases, ok = _drive_leg(node, State.TRAVEL_TO_CONSTRUCTION, EXC_POSE, until=lambda n: n._nav_client.goals)
+    assert not ok and phases == ['stow', 'reverse', 'send', 'navigating']
+    assert len(node._nav_client.goals) == 1 and node._leg['attempt'] == 1
+    assert node._leg['sent_at'] == node._now and not node._leg['final_turn_done']
+    assert 'final_turn' not in [h[1] for h in node._history]
+
+
+def test_direct_drive_then_blocked_goal_goes_to_nav2(node):
+    """The goal became blocked during the drive: no turn there; Nav2 (with the alternate-goal
+    logic in _send_leg_goal) takes over."""
+    _leg_world(node)
+    blocked = []
+    node._goal_blocked = lambda goal: bool(blocked)
+
+    def until(n):
+        if n._leg['phase'] == 'reverse':        # free when the drive started, blocked since
+            blocked.append(1)
+        return n._nav_client.goals
+    phases, ok = _drive_leg(node, State.TRAVEL_TO_CONSTRUCTION, EXC_POSE, until=until)
+    assert not ok and phases[-2:] == ['send', 'navigating'] and 'final_turn' not in phases
+    assert len(node._nav_client.goals) == 1
+
+
+def test_back_up_with_heading_already_right_goes_to_nav2(node):
+    """Goal straight behind at the same heading: back up; no final turn is needed, so Nav2
+    confirms the goal as before."""
+    _leg_world(node)
+    phases, ok = _drive_leg(node, State.TRAVEL_TO_CONSTRUCTION, (2.35, 0.0, math.pi),
+                            until=lambda n: n._nav_client.goals)
+    assert phases == ['stow', 'reverse', 'send', 'navigating']
+    assert node._history[-1][1:] == ['reverse', '-1.15 m'] and len(node._nav_client.goals) == 1
+
+
+def test_final_turn_that_does_not_turn_retries_with_nav2_then_succeeds(node):
+    """The final turn times out (wheels slip, the pose never turns): the arrival check fails
+    and the leg retries through Nav2 -- every navigating-phase field is in place on the way
+    (this sequence raised KeyError: 'sent_at' in the faster branch). Nav2 then succeeds."""
+    from action_msgs.msg import GoalStatus
+    from cac_sim.mission_state_machine import MissionStateMachine as M
+    _leg_world(node)
+    phases, ok = _drive_leg(node, State.TRAVEL_TO_CONSTRUCTION, EXC_POSE, turn=False,
+                            until=lambda n: n._nav_client.goals)
+    assert not ok
+    assert phases == ['stow', 'reverse', 'final_turn', 'navigating', 'wait_retry', 'send', 'navigating']
+    assert [h[1] for h in node._history if h[0] == 'construction'] == ['forward', 'final_turn', 'retry']
+    assert node._leg['attempt'] == 1 and len(node._nav_client.goals) == 1
+    node.pose = DIS_POSE                       # Nav2 turned the rover and reports success
+    node._nav_result = (GoalStatus.STATUS_SUCCEEDED, 0)
+    done = []
+    M._run_leg(node, lambda: done.append(True))
+    assert done and node._history[-1][1] == 'arrived'
+
+
+def _seed12_crater2(node):
+    """Seed 12, cycle 2 (integrated R3 and instrumented run d1, 2026-12-06): crater_2's
+    mapped cells end just inside the padded turn-in-place circle of the rover standing at
+    the excavation goal, but clear of its footprint. As a lethal box for this node's
+    footprint and padding: (x0, x1, y0, y1)."""
+    fp, pad = node._fp, node.get_parameter('mission.footprint_padding').value
+    x1 = EXC_POSE[0] - math.hypot(fp.front + pad, fp.half_width + pad) + 0.04
+    assert x1 < EXC_POSE[0] - (fp.front + pad) - 0.03      # the footprint itself stays clear
+    return (x1 - 0.25, x1, -0.15, 0.10)
+
+
+def test_seed12_turn_refused_after_forward_drive_then_start_occupied_retries(node):
+    """R3's sequence: forward drive, final turn refused (crater cells in the sweep), Nav2
+    goal, START_OCCUPIED. Each retry is a fresh Nav2 attempt with its timing fields set,
+    an escape motion runs between attempts, and the leg ends only through the normal
+    arrival check or after the bounded attempts -- a later-cycle failure returns home."""
+    from action_msgs.msg import GoalStatus
+    from cac_sim import mission_logic as ml
+    from cac_sim.mission_state_machine import MissionStateMachine as M
+    _leg_world(node, lethal=[_seed12_crater2(node)])
+    node._cycles = [{'cycle': 1, 'ok': True}]             # a later cycle: failure returns home
+    phases, ok = _drive_leg(node, State.TRAVEL_TO_EXCAVATION, (3.50, -0.08, math.radians(177)),
+                            until=lambda n: n._nav_client.goals)
+    assert not ok and phases == ['stow', 'reverse', 'send', 'navigating']
+    assert [h[1] for h in node._history if h[0] == 'excavation'] == ['forward']   # no final turn
+    seen = []
+    for attempt in (1, 2, 3):
+        leg = node._leg
+        assert leg['attempt'] == attempt and leg['phase'] == 'navigating'
+        assert leg['sent_at'] == node._now and not leg['final_turn_done'] and leg['blocked_checks'] == 0
+        n_goals = len(node._nav_client.goals)
+        node._nav_result = (GoalStatus.STATUS_ABORTED, ml.START_OCCUPIED)
+        for _ in range(600):
+            n_msgs = len(node._cmd_vel_pub.msgs)
+            M._run_leg(node, lambda: seen.append('arrived'))
+            if seen or node._legs or len(node._nav_client.goals) > n_goals:
+                break
+            if len(node._cmd_vel_pub.msgs) > n_msgs:          # move by the velocity just published
+                tw, (x, y, yaw) = node._cmd_vel_pub.msgs[-1], node.pose
+                node.pose = (x + tw.linear.x * 0.1 * math.cos(yaw), y + tw.linear.x * 0.1 * math.sin(yaw),
+                             yaw + tw.angular.z * 0.1)
+            node._now += 0.1
+        if seen or node._legs:
+            break
+    steps = [h[1] for h in node._history if h[0] == 'excavation']
+    assert steps[0] == 'forward' and 'retry' in steps
+    assert all(s in ('forward', 'retry', 'escape', 'final_turn', 'arrived', 'fail') for s in steps)
+    if seen:      # an escape cleared the turn: the leg still had to pass the arrival + zone check
+        assert steps[-1] == 'arrived'
+    else:         # three refusals: the attempt bound holds and the later cycle returns home
+        assert steps[-1] == 'fail' and node._legs[-1] == (State.RETURN, False)
+        assert node._state != State.FAILED
+
+
+def test_align_then_back_up_then_nav2_confirms(node):
+    """Goal straight behind but 17 deg off its heading: turn in place to the goal heading,
+    back up, then (heading already right) Nav2 confirms the goal with a fresh attempt."""
+    _leg_world(node)
+    start = (2.35, 0.0, math.pi + math.radians(17))
+    phases, ok = _drive_leg(node, State.TRAVEL_TO_CONSTRUCTION, start, until=lambda n: n._nav_client.goals)
+    assert phases == ['stow', 'reverse_align', 'reverse', 'send', 'navigating']
+    assert [h[1] for h in node._history if h[0] == 'construction'][:2] == ['align', 'reverse']
+    assert len(node._nav_client.goals) == 1 and node._leg['attempt'] == 1
+    assert node._leg['sent_at'] == node._now and not node._leg['final_turn_done']
+    assert node.pose[0] == pytest.approx(DIS_POSE[0], abs=0.05)
+
+
 def _run_cycles(node, rot_per_cycle):
     node._max_cycles = 10
     node._rot_since_fix = 13.0                     # after crossing the obstacle zone with scan stops

@@ -85,8 +85,11 @@ controller_server:
       # instead of arcing wide near obstacles.
       use_rotate_to_heading: true
       rotate_to_heading_min_angle: 0.6
-      rotate_to_heading_angular_vel: 0.7
-      max_angular_accel: 1.5
+      # The measured no-slip turn rate, like every other in-place turn (behavior_server
+      # spin, survey, scan stops, final turn): faster spins slide the rover sideways
+      # unseen by odometry (docs ISS-07). Acceleration as behavior_server's.
+      rotate_to_heading_angular_vel: 0.35
+      max_angular_accel: 1.0
       allow_reversing: false
       use_collision_detection: true
       max_allowed_time_to_collision_up_to_carrot: 1.5

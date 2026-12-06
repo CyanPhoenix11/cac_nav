@@ -210,8 +210,8 @@ Files: `urdf/rover_properties.xacro` (all numbers), `chassis.xacro`,
   spinning, which odometry cannot see. Measured after the fix: ≤ 0.007 m/s while
   spinning and 0.003 m/s in arcs. Faster in-place turns still slide: ~0.1 m/s at
   45–75 °/s (measured over 14 missions), so every in-place turn the stack commands
-  is limited to 0.35 rad/s (mission search/survey/escape, Nav2 behaviors) and Nav2's
-  Spin recovery is not used at all (see Autonomy stack).
+  is limited to 0.35 rad/s (mission search/survey/escape, Nav2 behaviors, RPP's
+  rotate-to-heading) and Nav2's Spin recovery is not used at all (see Autonomy stack).
 
 ### Excavator arm
 
@@ -397,7 +397,8 @@ EKF, robot_state_publisher); Gazebo's TF is not bridged.
   limited to 0.35 rad/s. Global planner: **Smac Lattice** with the shipped
   differential-drive primitives (full-footprint collision checks, turning in
   place); NavFn plans for a point and would route through gaps the body cannot turn
-  in. Controller: Regulated Pure Pursuit (0.20 m/s, rotate-to-heading); the behavior tree
+  in. Controller: Regulated Pure Pursuit (0.20 m/s, rotate-to-heading at 0.35 rad/s,
+angular acceleration 1.0 rad/s²; was 0.7 / 1.5 before `integrated-faster-baseline`); the behavior tree
   replans at 2 Hz and the global costmap updates at 4 Hz — a shallow crater is
   confirmed only ~1.5 m ahead, so reaction distance matters. Collision
   monitor on `/scan_filtered`. BT action-ack timeout 200 ms (Nav2's 20 ms default
@@ -500,7 +501,12 @@ verified before every leg. COMPLETE is published only after every leg was verifi
   costmap; otherwise Nav2 drives the leg. Before backing up it turns in place to the
   goal heading (sweep checked): backing along an arrival heading 17° off left the rover
   0.22 m beside the goal and Nav2's re-approach stopped where the bucket would have dug
-  in the construction zone (seed 10). Later cycles aim at the excavation goal candidate
+  in the construction zone (seed 10). The opposite case, goal straight ahead (excavation
+  pose ↔ discharge pose, 1.15 m apart, facing opposite ways), is a forward drive; when it
+  ends the mission starts the final turn in place directly (same costmap check and
+  arrival + zone verification as after Nav2) instead of first sending Nav2 a goal that
+  the turn would cancel. If the goal is blocked or the turn sweep is not clear, Nav2
+  takes the leg as before. Later cycles aim at the excavation goal candidate
   that was reached last time, skipping candidates blocked in the costmap (seed 10's
   primary goal touches the excavation-zone boulder). Arrival is verified the usual way.
 - **Scan stops.** While crossing the obstacle zone (≥ 0.3 m inside its x-limits),
@@ -760,6 +766,16 @@ From `CAC_2027_Rulebook.pdf`:
   detections are used (two markers within 3.5 m, three within 4.5 m), so the rover
   dead-reckons through the obstacle and excavation zones and is corrected only when
   it faces the start zone again.
+- **Seed 12, cycle 2: start refused at the excavation goal.** Arriving by the forward
+  drive the rover faces west, toward crater_2; its mapped cells lie ~0.84 m from the
+  rover centre, at the edge of the padded turn-in-place circle, so the final turn is
+  refused and Nav2 takes the leg (seen in both versions: original R1, integrated R3 and
+  instrumented run d1, 2026-12-06). Usually Nav2's back-up recovery moves the rover a few
+  cm and the turn then succeeds. In integrated R3 the planner instead refused the start
+  three times (START_OCCUPIED), the ±5° escapes alternated back to the refused pose, the
+  cycle was abandoned and the return leg failed the same way (mission FAILED). Recorded
+  costmaps (run d1) show crater_2's cells in the turn sweep but not under the footprint;
+  what the planner saw under R3's start is not recorded. Unresolved.
 - **Nav2 start refusals.** In one seed-10 run (2026-10-12) the planner refused a
   start although no lethal cell lay under the padded footprint in any recorded
   costmap; that mechanism inside Smac is still unverified. Later START_OCCUPIED events
@@ -805,6 +821,27 @@ From `CAC_2027_Rulebook.pdf`:
 ---
 
 ## Validation status
+
+**Branch `integrated-faster-baseline` (2026-12-06)** — the team's working baseline,
+from `navigation_simulation` (`34031ab`) plus: the direct final turn after the forward
+drive (with `_begin_navigating`, the shared initialization of a leg's navigating phase;
+the faster branch's version of this handoff raised `KeyError: 'sent_at'`), RPP
+rotate-to-heading 0.35 rad/s / 1.0 rad/s² (ISS-07), and the files the launch needs that
+were never committed (`bringup.py`, `marker_search.py`, `robots.yaml`, the hardware and
+description launches, the CAC_Bot model). `navigation_simulation` is the fallback.
+Unit tests **194 passed**. Gazebo (single runs per seed, nondeterministic; the original
+is `navigation_simulation` + the same uncommitted files):
+
+| Seeds | Integrated | Original |
+|---|---|---|
+| 9, 10, 12, 14 (one run each) | 4/4 PASS | 3/4 (seed 12: wheel in crater_2) |
+| 12, three more runs each | 1/3 PASS (r2 wheel in crater_2, r3 START_OCCUPIED → FAILED) | 3/3 PASS |
+| 12, two instrumented runs (costmap recorded) | 2/2 PASS | — |
+
+The crater_2 incursions happen on the first excavation leg (Nav2 only, no handoff) at
+the same place in both versions. Not shown either way: that the integrated version is
+more or less reliable or faster. Completed runs always stopped cycling on the drift
+budget, not on time.
 
 **Compliance rework (branch `compliance_rework`, 2026-10-19)** — container + rear gate +
 push plate, widened arm ranges, streamed arm motion, material model v2, 13-state workflow,

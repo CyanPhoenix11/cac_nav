@@ -1,0 +1,44 @@
+# Robot models selectable with robot:=<name> in launch/cac_sim.launch.py,
+# launch/cac_hardware.launch.py and launch/robot_description.launch.py
+# (read by cac_sim/bringup.py).
+#
+#   xacro            description file, relative to the package share directory
+#   nav2_footprint   Nav2 footprint polygon (base_footprint frame). null = keep the
+#                    footprint written in config/nav2_params.yaml (the rover's).
+#   actuators        gz JointPositionController command topics (std_msgs/Float64),
+#                    bridged ROS -> gz in simulation and expected by the hardware
+#                    drivers on the real robot (docs/hardware_interfaces.md)
+#   spawn_z          Gazebo spawn height of base_footprint (m)
+#   mission          true: mission_state_machine can drive this model's arm and
+#                    container. false: the simulation starts without the mission
+#                    node (a note is printed) and the hardware launch refuses
+#                    mission:=true (see `mission_note`).
+
+rover:
+  xacro: urdf/rover.urdf.xacro
+  nav2_footprint: null
+  actuators:
+    - /arm/boom_joint/cmd          # rad
+    - /arm/stick_joint/cmd         # rad
+    - /arm/bucket_joint/cmd        # rad
+    - /container/gate_joint/cmd    # rad, 0 = closed
+    - /container/pusher_joint/cmd  # m, 0 = home
+  spawn_z: 0.03
+  mission: true
+
+cac_bot:
+  xacro: urdf/cac_bot/cac_bot.urdf.xacro
+  # Measured from the CAD meshes over the full arm sweep: front 0.676 m (arm at
+  # ~0.4 rad), rear 0.234 m, half width 0.253 m; ~1-1.5 cm margin added
+  # (test/test_cac_bot_model.py checks that it contains the model).
+  nav2_footprint: "[[0.69, 0.27], [0.69, -0.27], [-0.25, -0.27], [-0.25, 0.27]]"
+  actuators:
+    - /arm/arm_joint/cmd                # rad, 0 .. 2.4086 (positive raises)
+    - /container/gate_slide_joint/cmd   # m, 0 = closed .. 0.13 open (slides up)
+  spawn_z: 0.03
+  mission: false
+  mission_note: >-
+    The mission workflow (dig, bucket-to-container transfer, push-plate discharge) is
+    written for the rover's 3-DOF arm, container and push plate. CAC_Bot has a 1-DOF arm
+    and a front slide gate and no push plate. Porting the mission needs mechanical-team
+    input (docs/urdf_launch_comm_audit_2026-11-04.md, section 1.4).

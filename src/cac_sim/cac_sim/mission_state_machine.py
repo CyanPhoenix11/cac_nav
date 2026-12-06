@@ -759,6 +759,16 @@ class MissionStateMachine(Node):
         goal.pose.pose.position.y = float(gy)
         goal.pose.pose.orientation.z = math.sin(gyaw / 2.0)
         goal.pose.pose.orientation.w = math.cos(gyaw / 2.0)
+        self._begin_navigating(leg)
+        self.get_logger().info(f'[{leg["name"]}] attempt {leg["attempt"]}/{self._max_attempts}: '
+                               f'goal ({gx:.2f}, {gy:.2f}, yaw {math.degrees(gyaw):.0f} deg)')
+        seq = self._goal_seq
+        self._nav_client.send_goal_async(goal).add_done_callback(lambda f: self._on_goal_response(f, seq))
+
+    def _begin_navigating(self, leg):
+        """Enter the leg's 'navigating' phase. Every path into that phase goes through
+        here: _run_leg reads these fields there (sent_at for the leg timeout, the
+        blocked-goal check state, final_turn_done). Older goals' results are ignored."""
         self._nav_result = None
         self._goal_handle = None
         self._goal_seq += 1
@@ -767,10 +777,6 @@ class MissionStateMachine(Node):
         leg['blocked_checks'] = 0
         leg['next_block_check'] = self._now_s() + 1.0
         leg['final_turn_done'] = False
-        self.get_logger().info(f'[{leg["name"]}] attempt {leg["attempt"]}/{self._max_attempts}: '
-                               f'goal ({gx:.2f}, {gy:.2f}, yaw {math.degrees(gyaw):.0f} deg)')
-        seq = self._goal_seq
-        self._nav_client.send_goal_async(goal).add_done_callback(lambda f: self._on_goal_response(f, seq))
 
     def _on_goal_response(self, future, seq):
         # responses/results of a goal that was cancelled or replaced are ignored; a goal
@@ -1105,8 +1111,19 @@ class MissionStateMachine(Node):
         return twist.linear.x == 0.0
 
     def _reverse_step(self, leg):
-        if self._drive_straight_step(leg['reverse']):
-            leg['phase'] = 'send'
+        if not self._drive_straight_step(leg['reverse']):
+            return
+        # After the forward drive between the excavation and discharge poses only the
+        # heading is left: start the final turn in place now rather than sending Nav2 a
+        # goal that the final turn would cancel on the next tick. Same conditions as
+        # from Nav2 (_start_final_turn), and the same arrival + zone check decides the
+        # leg afterwards. A blocked goal, or no final turn needed or possible, goes to
+        # Nav2 as before.
+        if not self._goal_blocked(leg['candidates'][leg['cand']]):
+            self._begin_navigating(leg)
+            if self._start_final_turn(leg):
+                return
+        leg['phase'] = 'send'
 
     def _next_free_candidate(self, leg) -> int:
         """Next candidate with no inscribed cost under the footprint (clear margin);

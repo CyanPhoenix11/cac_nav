@@ -1,0 +1,284 @@
+<?xml version="1.0"?>
+<robot name="cac_bot" xmlns:xacro="http://www.ros.org/wiki/xacro">
+  <!--
+    CAC_Bot: the team's CAD model (Fusion 360 export "main_Export_V3", CAC_Bot.zip),
+    adapted for ROS 2 Jazzy + Gazebo Harmonic. The geometry, masses, inertias, joint
+    origins, axes and limits come from source/CAC_Bot_fusion_export.urdf. The meshes in
+    meshes/cac_bot/ are byte-identical copies (source/SHA256SUMS). Every change from the
+    export is listed below and marked ADAPTATION in the file:
+
+      1. Names. The export's joint names contain spaces ("Revolute 8"), which ROS 2
+         parameters, gz topics and controller YAML cannot use. Renamed:
+           Revolute 11 / Wheels__3__1 -> front_left_wheel_joint / front_left_wheel_link
+           Revolute 9  / Wheels_1     -> front_right_wheel_joint / front_right_wheel_link
+           Revolute 10 / Wheels__2__1 -> rear_left_wheel_joint / rear_left_wheel_link
+           Revolute 8  / Wheels__1__1 -> rear_right_wheel_joint / rear_right_wheel_link
+           Revolute 14 / Arm_1        -> arm_joint / arm_link
+           Slider 13   / Gate_1       -> gate_slide_joint / gate_link
+           base_link (CAD body)       -> chassis_link
+         Front/left are worked out from the geometry: the arm points along CAD +Y.
+      2. Frames (REP-103). The CAD frame has forward = +Y and its origin is off-centre.
+         base_footprint (ground, centred between the four wheel contacts, x forward) ->
+         base_link (same x/y, axle height) -> chassis_link (the CAD frame, fixed yaw -90 deg).
+         Everything below chassis_link keeps the CAD numbers.
+      3. Wheel axes. In the export the right-hand wheels turn about CAD +X and the
+         left-hand wheels about -X, so the same velocity on all four spins the robot in
+         place. All four now use CAD -X (= base_link +Y): positive = forward, as the
+         DiffDrive system expects. The joints are continuous, so nothing else changes.
+      4. Sensors. The CAD has none. The shared sensor macros (sensors.xacro) are
+         mounted at PLACEHOLDER poses (cac_bot_* sensor properties below) so the
+         simulation can run the autonomy stack. They are NOT the real mounts: the
+         hardware team must supply those.
+      5. Simulation only (inside xacro:if sim): cylinder wheel collisions at the
+         measured mesh radius (the 584-triangle mesh wheels roll unevenly); the rover's
+         validated skid-steer friction model instead of the export's mu 0.2; gz-sim
+         DiffDrive / JointStatePublisher / JointPositionController systems instead of
+         the export's Gazebo-Classic libgazebo_ros_control.so; an arm hold position of
+         0.20 rad (at the CAD zero the bucket is 1.6 cm below the wheel contact plane).
+      6. Removed: the ROS 1 <transmission> blocks (hardware_interface/EffortJointInterface)
+         and Classic <gazebo> material tags. ros2_control is not used by the simulation.
+         The hardware team can merge a <ros2_control> block with
+         ros2_control:=<file.xacro> (see docs/hardware_interfaces.md).
+
+    NOT ADAPTED, FLAGGED (docs/urdf_launch_comm_audit_2026-11-04.md):
+      - total mass 260.5 kg (CAD material densities), more than 3x the 80 kg rule limit;
+      - joint effort 100 / velocity 100 are exporter defaults, not actuator data;
+      - the mission workflow (dig / transfer / dump) is written for the rover's 3-DOF arm,
+        container and push plate. It does not run on this model (config/robots.yaml).
+
+    Arguments:
+      sim:=true|false          false omits every Gazebo plugin/surface block (hardware)
+      ros2_control:=<path>     optional xacro file with a <ros2_control> block to merge
+  -->
+  <xacro:arg name="sim" default="true"/>
+  <xacro:arg name="ros2_control" default=""/>
+
+  <xacro:include filename="../rover_macros.xacro"/>
+  <xacro:include filename="../sensors.xacro"/>
+  <xacro:include filename="../gazebo_plugins.xacro"/>
+
+  <!-- ============================== PROPERTIES ============================== -->
+  <xacro:property name="mesh_dir" value="package://cac_sim/meshes/cac_bot"/>
+  <!-- Measured from the wheel meshes (bounding boxes, mm -> m): -->
+  <xacro:property name="wheel_radius" value="0.0845"/>
+  <xacro:property name="wheel_thickness" value="0.08"/>
+  <!-- half the wheel-centre separation, 0.4262 m (DiffDrive wheel_separation) -->
+  <xacro:property name="wheel_y_offset" value="0.2131"/>
+  <!-- base_footprint expressed in the CAD frame: centre of the four contact points -->
+  <xacro:property name="cad_cx" value="0.0045"/>
+  <xacro:property name="cad_cy" value="-0.004311"/>
+  <xacro:property name="cad_ground_z" value="-0.15"/>
+  <xacro:property name="axle_z" value="${-0.0655 - cad_ground_z}"/>   <!-- 0.0845 above ground -->
+  <!-- Wheel collision centre, along the axle, from each wheel joint (mesh centre). -->
+  <xacro:property name="wheel_hub_offset" value="0.03498"/>
+
+  <!-- Skid-steer friction: the rover's validated values (rover_properties.xacro),
+       SIMULATION choice. Turning needs mu_lateral < mu_longitudinal * track/wheelbase
+       (here 0.426 / 0.300 = 1.42). -->
+  <xacro:property name="wheel_mu_lateral" value="0.3"/>
+  <xacro:property name="wheel_mu_longitudinal" value="1.0"/>
+  <xacro:property name="wheel_slip_lateral" value="0.003"/>
+
+  <!-- Arm / gate controllers (SIMULATION gains; effort limits = the export's 100) -->
+  <xacro:property name="arm_effort" value="100.0"/>
+  <xacro:property name="gate_effort" value="100.0"/>
+  <xacro:property name="arm_hold" value="0.20"/>      <!-- rad; bucket 5 cm above ground -->
+
+  <!-- LiDAR self-filter bits (same scheme as rover_properties.xacro) -->
+  <xacro:property name="self_filter_flags" value="0xFFFFFFFE"/>
+  <xacro:property name="lidar_visibility_mask" value="0x00000001"/>
+  <material name="sensor_orange"><color rgba="0.9 0.4 0.05 1"/></material>
+  <material name="silver"><color rgba="0.7 0.7 0.7 1"/></material>
+  <material name="wheel_black"><color rgba="0.05 0.05 0.05 1"/></material>
+  <material name="arm_yellow"><color rgba="0.95 0.75 0.1 1"/></material>
+
+  <!-- PLACEHOLDER sensor mounts, relative to base_link (x forward, z up, origin at
+       axle height between the wheels). NOT hardware data:
+       - LiDAR scan plane 0.10 m above ground (the height wall_filter assumes), just
+         ahead of the chassis front face (x 0.24);
+       - IMU at base_link;
+       - RGB-D camera on the chassis top front edge (0.42 m above ground), 0.30 rad down.
+         The arm passes in front of it when raised above ~0.6 rad. -->
+  <xacro:property name="cac_bot_lidar_xyz" value="0.27 0 ${0.10 - axle_z}"/>
+  <xacro:property name="cac_bot_imu_xyz" value="0 0 0"/>
+  <xacro:property name="cac_bot_camera_xyz" value="0.25 0 ${0.42 - axle_z}"/>
+  <xacro:property name="cac_bot_camera_rpy" value="0 0.30 0"/>
+
+  <!-- ================================ FRAMES ================================ -->
+  <link name="base_footprint"/>
+  <link name="base_link"/>
+  <joint name="base_footprint_joint" type="fixed">
+    <parent link="base_footprint"/>
+    <child link="base_link"/>
+    <origin xyz="0 0 ${axle_z}" rpy="0 0 0"/>
+  </joint>
+  <!-- ADAPTATION 2: the CAD body. CAD +Y -> base_link +X, CAD -X -> base_link +Y. -->
+  <joint name="chassis_joint" type="fixed">
+    <parent link="base_link"/>
+    <child link="chassis_link"/>
+    <origin xyz="${-cad_cy} ${cad_cx} ${-cad_ground_z - axle_z}" rpy="0 0 ${-pi/2}"/>
+  </joint>
+
+  <!-- ============================ CAD BODY (export) ============================ -->
+  <link name="chassis_link">
+    <inertial>
+      <origin xyz="0.004511820049530057 -0.04286005634674004 0.0977730345043292" rpy="0 0 0"/>
+      <mass value="186.82623333118536"/>
+      <inertia ixx="3.066856" iyy="2.98986" izz="4.31764" ixy="0.0" iyz="0.366762" ixz="0.0"/>
+    </inertial>
+    <visual>
+      <geometry><mesh filename="${mesh_dir}/base_link.stl" scale="0.001 0.001 0.001"/></geometry>
+      <material name="silver"/>
+    </visual>
+    <collision>
+      <geometry><mesh filename="${mesh_dir}/base_link.stl" scale="0.001 0.001 0.001"/></geometry>
+    </collision>
+  </link>
+  <xacro:lidar_self_filter link="chassis_link"/>
+
+  <!-- One CAD wheel. xyz = the export's joint origin; mesh_xyz = the export's visual
+       origin; hub = +-wheel_hub_offset, the mesh centre along the axle. -->
+  <xacro:macro name="cad_wheel" params="prefix mesh xyz mesh_xyz hub ixyz">
+    <link name="${prefix}_wheel_link">
+      <inertial>
+        <origin xyz="${ixyz}" rpy="0 0 0"/>
+        <mass value="14.05939917120893"/>
+        <inertia ixx="0.05029" iyy="0.032619" izz="0.032619" ixy="0.0" iyz="0.0" ixz="0.0"/>
+      </inertial>
+      <visual>
+        <origin xyz="${mesh_xyz}" rpy="0 0 0"/>
+        <geometry><mesh filename="${mesh_dir}/${mesh}.stl" scale="0.001 0.001 0.001"/></geometry>
+        <material name="wheel_black"/>
+      </visual>
+      <xacro:if value="$(arg sim)">
+        <!-- ADAPTATION 5: cylinder at the mesh centre, axis along the axle (link X) -->
+        <collision>
+          <origin xyz="${hub} 0 0" rpy="0 ${pi/2} 0"/>
+          <geometry><cylinder radius="${wheel_radius}" length="${wheel_thickness}"/></geometry>
+        </collision>
+      </xacro:if>
+      <xacro:unless value="$(arg sim)">
+        <collision>
+          <origin xyz="${mesh_xyz}" rpy="0 0 0"/>
+          <geometry><mesh filename="${mesh_dir}/${mesh}.stl" scale="0.001 0.001 0.001"/></geometry>
+        </collision>
+      </xacro:unless>
+    </link>
+    <joint name="${prefix}_wheel_joint" type="continuous">
+      <parent link="chassis_link"/>
+      <child link="${prefix}_wheel_link"/>
+      <origin xyz="${xyz}" rpy="0 0 0"/>
+      <!-- ADAPTATION 3: CAD -X = base_link +Y for every wheel -->
+      <axis xyz="-1 0 0"/>
+    </joint>
+    <xacro:lidar_self_filter link="${prefix}_wheel_link"/>
+    <xacro:if value="$(arg sim)">
+      <!-- Collision Z is the axle after the pi/2 pitch above: mu / slip1 = sideways,
+           mu2 = rolling direction (as in wheels.xacro). -->
+      <gazebo reference="${prefix}_wheel_link">
+        <collision>
+          <surface>
+            <friction>
+              <ode>
+                <mu>${wheel_mu_lateral}</mu>
+                <mu2>${wheel_mu_longitudinal}</mu2>
+                <fdir1>0 0 1</fdir1>
+                <slip1>${wheel_slip_lateral}</slip1>
+                <slip2>0.0</slip2>
+              </ode>
+            </friction>
+          </surface>
+        </collision>
+      </gazebo>
+    </xacro:if>
+  </xacro:macro>
+
+  <xacro:cad_wheel prefix="front_left" mesh="Wheels__3__1" xyz="-0.173608 0.145689 -0.0655"
+                   mesh_xyz="0.173608 -0.145689 0.0655" hub="${-wheel_hub_offset}"
+                   ixyz="-0.03507418077489402 3.146049609714652e-07 0"/>
+  <xacro:cad_wheel prefix="front_right" mesh="Wheels_1" xyz="0.182632 0.145689 -0.0655"
+                   mesh_xyz="-0.182632 -0.145689 0.0655" hub="${wheel_hub_offset}"
+                   ixyz="0.035073820873954054 3.1460494301360775e-07 0"/>
+  <xacro:cad_wheel prefix="rear_left" mesh="Wheels__2__1" xyz="-0.173608 -0.154311 -0.0655"
+                   mesh_xyz="0.173608 0.154311 0.0655" hub="${-wheel_hub_offset}"
+                   ixyz="-0.03507418077489402 3.146049609714652e-07 0"/>
+  <xacro:cad_wheel prefix="rear_right" mesh="Wheels__1__1" xyz="0.182632 -0.154311 -0.0655"
+                   mesh_xyz="-0.182632 0.154311 0.0655" hub="${wheel_hub_offset}"
+                   ixyz="0.03507382087395383 3.146049593338862e-07 0"/>
+
+  <!-- Front gate: slides up (CAD +Z) from closed (0) to 0.13 m. -->
+  <link name="gate_link">
+    <inertial>
+      <origin xyz="-0.1125001799504701 6.55319962636347e-05 1.0537849397251886e-07" rpy="0 0 0"/>
+      <mass value="0.7583100000000004"/>
+      <inertia ixx="0.001239" iyy="0.004368" izz="0.00313" ixy="0.0" iyz="0.0" ixz="0.0"/>
+    </inertial>
+    <visual>
+      <origin xyz="-0.117012 -0.197189 -0.082136" rpy="0 0 0"/>
+      <geometry><mesh filename="${mesh_dir}/Gate_1.stl" scale="0.001 0.001 0.001"/></geometry>
+      <material name="silver"/>
+    </visual>
+    <collision>
+      <origin xyz="-0.117012 -0.197189 -0.082136" rpy="0 0 0"/>
+      <geometry><mesh filename="${mesh_dir}/Gate_1.stl" scale="0.001 0.001 0.001"/></geometry>
+    </collision>
+  </link>
+  <joint name="gate_slide_joint" type="prismatic">
+    <origin xyz="0.117012 0.197189 0.082136" rpy="0 0 0"/>
+    <parent link="chassis_link"/>
+    <child link="gate_link"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="0.0" upper="0.13" effort="100" velocity="100"/>
+    <dynamics damping="5.0" friction="0.0"/>
+  </joint>
+  <xacro:lidar_self_filter link="gate_link"/>
+
+  <!-- Arm + bucket: one revolute joint, positive raises the bucket up and over the
+       chassis (0 .. 2.4086 rad). -->
+  <link name="arm_link">
+    <inertial>
+      <origin xyz="-0.1610201943715832 0.22240262432366367 -0.12227237952288941" rpy="0 0 0"/>
+      <mass value="16.636396660743536"/>
+      <inertia ixx="0.176616" iyy="0.379914" izz="0.458546" ixy="0.017252" iyz="0.0672" ixz="-0.00879"/>
+    </inertial>
+    <visual>
+      <origin xyz="-0.172632 -0.215689 -0.04" rpy="0 0 0"/>
+      <geometry><mesh filename="${mesh_dir}/Arm_1.stl" scale="0.001 0.001 0.001"/></geometry>
+      <material name="arm_yellow"/>
+    </visual>
+    <collision>
+      <origin xyz="-0.172632 -0.215689 -0.04" rpy="0 0 0"/>
+      <geometry><mesh filename="${mesh_dir}/Arm_1.stl" scale="0.001 0.001 0.001"/></geometry>
+    </collision>
+  </link>
+  <joint name="arm_joint" type="revolute">
+    <origin xyz="0.172632 0.215689 0.04" rpy="0 0 0"/>
+    <parent link="chassis_link"/>
+    <child link="arm_link"/>
+    <axis xyz="1 0 0"/>
+    <limit lower="0.0" upper="2.408554" effort="100" velocity="100"/>
+    <dynamics damping="5.0" friction="0.0"/>
+  </joint>
+  <xacro:lidar_self_filter link="arm_link"/>
+
+  <!-- ================================ SENSORS ================================ -->
+  <xacro:lidar       parent="base_link" xyz="${cac_bot_lidar_xyz}"  rpy="0 0 0"/>
+  <xacro:imu         parent="base_link" xyz="${cac_bot_imu_xyz}"    rpy="0 0 0"/>
+  <xacro:rgbd_camera parent="base_link" xyz="${cac_bot_camera_xyz}" rpy="${cac_bot_camera_rpy}"/>
+
+  <!-- ============================ GAZEBO SYSTEMS ============================ -->
+  <xacro:if value="$(arg sim)">
+    <xacro:skid_steer_drive left_front="front_left_wheel_joint"   left_rear="rear_left_wheel_joint"
+                            right_front="front_right_wheel_joint" right_rear="rear_right_wheel_joint"/>
+    <xacro:joint_state_publisher/>
+    <!-- Gravity torque on the arm is up to ~41 N m (16.6 kg at 0.25 m). -->
+    <xacro:position_controller joint="arm_joint" group="arm" p="400" i="100" d="40"
+                               effort="${arm_effort}" i_lim="60" initial="${arm_hold}"/>
+    <xacro:position_controller joint="gate_slide_joint" group="container" p="500" i="50" d="20"
+                               effort="${gate_effort}" i_lim="20"/>
+  </xacro:if>
+
+  <xacro:if value="${'$(arg ros2_control)' != ''}">
+    <xacro:include filename="$(arg ros2_control)"/>
+  </xacro:if>
+</robot>
