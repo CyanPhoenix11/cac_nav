@@ -25,6 +25,7 @@ Started by launch/cac_sim.launch.py only (simulation, autonomy:=true, robot
 without a mission node). The hardware launch never moves the robot on its own.
 """
 import json
+import math
 
 import rclpy
 from geometry_msgs.msg import Twist
@@ -43,12 +44,15 @@ class MarkerSearch(Node):
         super().__init__('marker_search')
         self.declare_parameter('localize_spin_rate', 0.35)   # rad/s, as mission_state_machine
         self.declare_parameter('localize_timeout_sec', 90.0)
+        self.declare_parameter('localize_max_rot_rad', 9.42)
         self._cmd = self.create_publisher(Twist, 'cmd_vel', 10)
         self._tf = Buffer()
         self._tf_listener = TransformListener(self._tf, self)
         self._initialized = False
         self._fixes = 0
         self._t0 = None
+        self._prev_yaw = None
+        self._rot_rad = 0.0
         self.done = False
         self.create_subscription(String, '/localization/status', self._on_status, 10)
         self._timer = self.create_timer(0.1, self._tick)
@@ -71,14 +75,19 @@ class MarkerSearch(Node):
         self.done = True
 
     def _tick(self):
+        try:
+            q = self._tf.lookup_transform('odom', 'base_footprint', Time()).transform.rotation
+        except TransformException:
+            return
+        yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
         if self._t0 is None:
-            try:
-                self._tf.lookup_transform('odom', 'base_footprint', Time())
-            except TransformException:
-                return
             self._t0 = self._now()
+            self._prev_yaw = yaw
             self.get_logger().info('No mission node for this robot: turning in place to find the start-zone '
                                    'markers (same steps as the mission LOCALIZE state)...')
+        else:
+            self._rot_rad += abs(math.atan2(math.sin(yaw - self._prev_yaw), math.cos(yaw - self._prev_yaw)))
+            self._prev_yaw = yaw
         elapsed = self._now() - self._t0
         if self._initialized:
             return self._finish(True, f'Localized from markers after {elapsed:.1f} s ({self._fixes} fixes); '
@@ -86,6 +95,9 @@ class MarkerSearch(Node):
         if elapsed > self.get_parameter('localize_timeout_sec').value:
             return self._finish(False, 'No marker fix within localize_timeout_sec: map -> odom is not published, '
                                        'Nav2 cannot activate. Turn the robot toward the start-zone markers.')
+        if self._rot_rad >= self.get_parameter('localize_max_rot_rad').value:
+            return self._finish(False, 'No marker fix within localize_max_rot_rad: stopping rotation to avoid '
+                                       'digging into sand. Turn the robot toward the start-zone markers.')
         twist = Twist()
         if elapsed % PERIOD_SEC < ROTATE_SEC:
             twist.angular.z = float(self.get_parameter('localize_spin_rate').value)

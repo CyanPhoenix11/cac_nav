@@ -131,6 +131,14 @@
       survey_hold_sec: 1.2
       survey_turn_rate: 0.35
       survey_timeout_sec: 60.0
+      survey_max_rot_rad: 6.28
+      # Spot-rotation guards: cap rotation while staying within spot_radius (m)
+      # so the skid-steer rover does not repeatedly spin in the same sand.
+      spot_radius: 0.25
+      max_spot_rotation_rad: 8.0
+      max_nav_spot_rotation_rad: 5.0
+      max_scan_spot_rotation_rad: 2.5
+      max_escape_turn_spot_rad: 1.5
       leg_timeout_sec: 240.0   # per attempt
       # Excavate -> carry -> dump cycles. num_cycles is the MAXIMUM; another cycle
       # starts only if elapsed mission time + the longest cycle so far + the return

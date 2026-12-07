@@ -212,12 +212,20 @@ class MissionStateMachine(Node):
         dp('arm.dig_lip_forward', 0.94)             # lip ahead of base_footprint at the dig pose (FK)
         dp('localize_spin_rate', 0.35)       # rad/s while searching for markers
         dp('localize_timeout_sec', 90.0)
+        dp('localize_max_rot_rad', 9.42)     # ~1.5 turns: stop spinning in place if no marker fix
         # Obstacle-zone survey (deg, map frame; 0 = east, toward the obstacle zone).
         # 30 deg steps with the camera's 66 deg view: about -93..+93 deg covered.
         dp('mission.survey_headings', [-60.0, -30.0, 0.0, 30.0, 60.0])
         dp('mission.survey_hold_sec', 1.2)       # still time per heading (detector: 2 frames at 8 Hz)
         dp('mission.survey_turn_rate', 0.35)     # rad/s, the measured no-slip turn rate
         dp('mission.survey_timeout_sec', 60.0)
+        dp('mission.survey_max_rot_rad', 6.28)   # cap survey sweep at 1 full turn
+        # Spot-rotation guards: prevent rotating repeatedly in the same spot and digging into sand.
+        dp('mission.spot_radius', 0.25)
+        dp('mission.max_spot_rotation_rad', 8.0)
+        dp('mission.max_nav_spot_rotation_rad', 5.0)
+        dp('mission.max_scan_spot_rotation_rad', 2.5)
+        dp('mission.max_escape_turn_spot_rad', 1.5)
         dp('mission.footprint_padding', 0.02)   # = Nav2 footprint_padding (test_consistency)
         dp('escape_timeout_sec', 15.0)
         # Scan stops while crossing the obstacle zone (mission_logic.scan_due): pause the
@@ -316,6 +324,12 @@ class MissionStateMachine(Node):
         self._fixes_seen = 0
         self._rot_at_cycle_end = []
         self._rot_base = None       # _rot_since_fix at the first excavation arrival
+        self._spot_tracker = ml.SpotRotationTracker(g('mission.spot_radius').value)
+        self._nav_spot_rot = 0.0
+        self._spot_escape_turned = False
+        self._spot_final_turn_done = False
+        self._spot_rot_trips = 0
+        self._spot_trip_rot = 0.0
         self._summary_logged = False
 
         self._tf_buffer = Buffer()
@@ -509,13 +523,41 @@ class MissionStateMachine(Node):
 
     def _track_rotation(self):
         try:
-            q = self._tf_buffer.lookup_transform('odom', 'base_footprint', rclpy.time.Time()).transform.rotation
+            t = self._tf_buffer.lookup_transform('odom', 'base_footprint', rclpy.time.Time())
         except TransformException:
             return
+        q = t.transform.rotation
         yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
         if self._odom_yaw is not None:
             self._rot_since_fix += abs(ml.angle_diff(yaw, self._odom_yaw))
         self._odom_yaw = yaw
+        self._update_spot_tracker(t.transform.translation.x, t.transform.translation.y, yaw)
+
+    def _update_spot_tracker(self, x: float, y: float, yaw: float):
+        moved, dyaw = self._spot_tracker.update(x, y, yaw)
+        if moved:
+            self._nav_spot_rot = 0.0
+            self._spot_escape_turned = False
+            self._spot_final_turn_done = False
+            self._spot_rot_trips = 0
+            self._spot_trip_rot = 0.0
+        elif self._leg is not None and self._leg.get('phase') == 'navigating':
+            self._nav_spot_rot += dyaw
+
+    def _track_spot_from_pose(self):
+        """Fallback spot update from localized pose when odom TF is absent (unit tests)."""
+        if self._odom_yaw is None:
+            pose = self._pose()
+            if pose is not None:
+                self._update_spot_tracker(*pose)
+
+    def _reset_spot_tracker(self):
+        self._spot_tracker.reset()
+        self._nav_spot_rot = 0.0
+        self._spot_escape_turned = False
+        self._spot_final_turn_done = False
+        self._spot_rot_trips = 0
+        self._spot_trip_rot = 0.0
 
     def _drift_estimate(self) -> float:
         base = self._rot_base if self._rot_base is not None else self._rot_since_fix
@@ -707,6 +749,7 @@ class MissionStateMachine(Node):
     def _start_leg(self, state: State, reverse_first: bool = False):
         leg = _LEG_OF_STATE[state]
         goal = tuple(self.get_parameter(_GOAL_PARAM[leg]).value)
+        self._nav_spot_rot = 0.0
         self._leg = {'name': leg, 'candidates': ml.candidate_goals(leg, goal, self._zones, self._fp),
                      'cand': 0, 'attempt': 0, 'phase': 'stow', 'retry_at': None, 'reverse_first': reverse_first}
         # later cycles start from the excavation goal that worked last time (seed 10: the
@@ -802,6 +845,7 @@ class MissionStateMachine(Node):
             self._costmap, goal, self._fp, pad=self.get_parameter('mission.footprint_padding').value))
 
     def _run_leg(self, on_success):
+        self._track_spot_from_pose()
         leg = self._leg
         if leg['phase'] == 'stow':
             arm = self._arm_status()
@@ -840,6 +884,8 @@ class MissionStateMachine(Node):
         if leg['phase'] == 'scan':
             return self._scan_step(leg)
         # navigating
+        if self._nav_result is None and self._spot_rotation_exceeded():
+            return self._abort_spot_rotation(leg)
         if self._nav_result is None and not leg['final_turn_done'] and self._start_final_turn(leg):
             return
         if self._nav_result is None and self._start_scan(leg):
@@ -896,7 +942,45 @@ class MissionStateMachine(Node):
         if self._nav_result is not None and code == ml.START_OCCUPIED and pose is not None:
             self._start_escape(leg, pose)
 
+    def _spot_rotation_exceeded(self) -> bool:
+        max_nav = self.get_parameter('mission.max_nav_spot_rotation_rad').value
+        max_spot = self.get_parameter('mission.max_spot_rotation_rad').value
+        if self._nav_spot_rot >= max_nav:
+            return True
+        if self._spot_rot_trips == 0:
+            return self._spot_tracker.spot_rot_rad >= max_spot
+        return self._spot_tracker.spot_rot_rad - self._spot_trip_rot >= 3.0
+
+    def _abort_spot_rotation(self, leg):
+        if self._goal_handle is not None:
+            self._goal_handle.cancel_goal_async()
+        self._goal_seq += 1
+        self._cmd_vel_pub.publish(Twist())
+        self._spot_rot_trips += 1
+        self._spot_trip_rot = self._spot_tracker.spot_rot_rad
+        nav_rot = self._nav_spot_rot
+        self._nav_spot_rot = 0.0
+        pose = self._pose()
+        pose_txt = f'({pose[0]:.2f}, {pose[1]:.2f}, {math.degrees(pose[2]):.0f} deg)' if pose else 'unknown'
+        why = (f'rotated {self._spot_tracker.spot_rot_rad:.1f} rad in the same spot '
+               f'(nav {nav_rot:.1f} rad); stopping spin to avoid digging into sand')
+        self.get_logger().warn(f'[{leg["name"]}] {why}; pose {pose_txt}')
+        self._history.append([leg['name'], 'spot_rotation_limit', why])
+        if self._spot_rot_trips >= 2 or leg['attempt'] >= self._max_attempts:
+            self._failed_action(f'{leg["name"]} leg', why)
+            if leg['name'] != 'return' and self._cycles:
+                return self._abandon_cycles(leg['name'], why)
+            return self._fail(f'leg "{leg["name"]}" failed: {why}')
+        leg['cand'] = self._next_free_candidate(leg)
+        leg['phase'] = 'wait_retry'
+        leg['retry_at'] = self._now_s() + 3.0
+        if pose is not None:
+            self._start_escape(leg, pose, allow_turn=False, reason='spot_rotation_limit')
+
     def _start_final_turn(self, leg) -> bool:
+        if self._spot_final_turn_done or \
+                self._spot_tracker.spot_rot_rad >= self.get_parameter('mission.max_spot_rotation_rad').value:
+            return False
         goal, pose = leg['candidates'][leg['cand']], self._pose()
         if pose is None or math.hypot(pose[0] - goal[0], pose[1] - goal[1]) > \
                 self.get_parameter('mission.final_turn_radius').value:
@@ -907,6 +991,7 @@ class MissionStateMachine(Node):
                 self._costmap, pose, goal[2], self._fp, self.get_parameter('mission.footprint_padding').value):
             return False
         leg['final_turn_done'] = True
+        self._spot_final_turn_done = True
         if self._goal_handle is not None:
             self._goal_handle.cancel_goal_async()
         self._goal_seq += 1
@@ -930,25 +1015,32 @@ class MissionStateMachine(Node):
             leg['phase'] = 'navigating'
             self._nav_result = (GoalStatus.STATUS_SUCCEEDED, ml.NONE)   # verified by arrival + zone checks
 
-    def _start_escape(self, leg, pose):
+    def _start_escape(self, leg, pose, allow_turn: bool = None, reason: str = 'START_OCCUPIED'):
         pad = self.get_parameter('mission.footprint_padding').value
+        if allow_turn is None:
+            allow_turn = (not self._spot_escape_turned and
+                          self._spot_tracker.spot_rot_rad <
+                          self.get_parameter('mission.max_escape_turn_spot_rad').value)
         # Lethal cells under the start: clear them with the smallest motion. None
         # (the planner refused a start this costmap copy shows free): move to the
         # clearest reachable pose instead of a token 5 deg turn.
         objective = 'smallest' if self._costmap is not None and ml.lethal_cells(
             self._costmap, pose, self._fp, pad) else 'clearest'
         motion = None if self._costmap is None else ml.escape_motion(
-            self._costmap, pose, self._fp, pad=pad, objective=objective)
+            self._costmap, pose, self._fp, pad=pad, objective=objective, allow_turn=allow_turn)
         if motion is None and self._costmap is not None:
             motion = ml.escape_motion(self._costmap, pose, self._fp, pad=pad, objective=objective,
-                                      max_drive=self.get_parameter('escape_long_drive').value)
+                                      max_drive=self.get_parameter('escape_long_drive').value,
+                                      allow_turn=allow_turn)
         if motion is None:
-            self.get_logger().warn(f'[{leg["name"]}] START_OCCUPIED: no collision-free escape motion found.')
+            self.get_logger().warn(f'[{leg["name"]}] {reason}: no collision-free escape motion found.')
             self._history.append([leg['name'], 'escape', 'none found'])
             return
         kind, amount = motion
+        if kind == 'turn':
+            self._spot_escape_turned = True
         txt = f'turn {math.degrees(amount):.0f} deg' if kind == 'turn' else f'drive {amount:+.2f} m'
-        self.get_logger().warn(f'[{leg["name"]}] START_OCCUPIED: escaping with {txt} before retrying.')
+        self.get_logger().warn(f'[{leg["name"]}] {reason}: escaping with {txt} before retrying.')
         self._history.append([leg['name'], 'escape', txt])
         leg['phase'] = 'escape'
         leg['escape'] = {'kind': kind, 'amount': amount, 'start': pose, 't0': self._now_s()}
@@ -976,6 +1068,8 @@ class MissionStateMachine(Node):
 
     def _start_scan(self, leg) -> bool:
         g = self.get_parameter
+        if self._spot_tracker.spot_rot_rad >= g('mission.max_scan_spot_rotation_rad').value:
+            return False
         offsets = list(g('mission.scan_offsets_deg').value)
         pose = self._pose()
         if not offsets or pose is None or not ml.scan_due(pose, leg.get('last_scan'), g('mission.scan_spacing').value,
@@ -988,14 +1082,18 @@ class MissionStateMachine(Node):
         self._goal_seq += 1
         self._cmd_vel_pub.publish(Twist())
         leg['phase'] = 'scan'
-        leg['scan'] = {'heads': heads, 'k': 0, 'hold_since': None, 't0': self._now_s(), 'skipped': 0}
+        leg['scan'] = {'heads': heads, 'k': 0, 'hold_since': None, 't0': self._now_s(), 'skipped': 0,
+                       'rot0': self._spot_tracker.spot_rot_rad}
         self._history.append([leg['name'], 'scan', f'at ({pose[0]:.2f}, {pose[1]:.2f})'])
         return True
 
     def _scan_step(self, leg):
+        self._track_spot_from_pose()
         sc, pose, twist = leg['scan'], self._pose(), Twist()
         g = self.get_parameter
-        done = sc['k'] >= len(sc['heads']) or self._now_s() - sc['t0'] > g('mission.scan_timeout_sec').value
+        done = (sc['k'] >= len(sc['heads'])
+                or self._now_s() - sc['t0'] > g('mission.scan_timeout_sec').value
+                or self._spot_tracker.spot_rot_rad - sc.get('rot0', 0.0) >= math.radians(240.0))
         if not done and pose is not None:
             target = sc['heads'][sc['k']]
             if sc['hold_since'] is None and abs(ml.angle_diff(target, pose[2])) > math.radians(3.0):
@@ -1176,6 +1274,9 @@ class MissionStateMachine(Node):
             return self._start_survey(pose)
         if self._elapsed() > self.get_parameter('localize_timeout_sec').value:
             return self._fail('no marker fix within localize_timeout_sec')
+        if self._rot_since_fix >= self.get_parameter('localize_max_rot_rad').value:
+            self._cmd_vel_pub.publish(Twist())
+            return self._fail('no marker fix within localize_max_rot_rad')
         # Turn in steps: rotate 1.2 s, then hold still 1.0 s. marker_localizer
         # ignores frames taken while turning (image/odometry timing errors), so
         # the pauses are when the markers are actually measured.
@@ -1187,18 +1288,28 @@ class MissionStateMachine(Node):
     def _start_survey(self, pose):
         heads = [math.radians(h) for h in self.get_parameter('mission.survey_headings').value]
         if not heads:
+            self._reset_spot_tracker()
             return self._start_leg(State.TRAVEL_TO_EXCAVATION)
         # sweep from the end nearer the current heading
         if abs(ml.angle_diff(heads[-1], pose[2])) < abs(ml.angle_diff(heads[0], pose[2])):
             heads = heads[::-1]
-        self._survey = {'heads': heads, 'k': 0, 'hold_since': None}
+        self._survey = {'heads': heads, 'k': 0, 'hold_since': None, 'rot': 0.0, 'prev_yaw': pose[2]}
         self._set_state(State.SURVEY, f'{len(heads)} headings')
 
     def _handle_survey(self):
         sv, pose, twist = self._survey, self._pose(), Twist()
+        if pose is not None:
+            sv['rot'] = sv.get('rot', 0.0) + abs(ml.angle_diff(pose[2], sv.get('prev_yaw', pose[2])))
+            sv['prev_yaw'] = pose[2]
         if self._elapsed() > self.get_parameter('mission.survey_timeout_sec').value:
             self.get_logger().warn('Survey timed out; continuing with what was seen.')
             self._cmd_vel_pub.publish(twist)
+            self._reset_spot_tracker()
+            return self._start_leg(State.TRAVEL_TO_EXCAVATION)
+        if sv.get('rot', 0.0) >= self.get_parameter('mission.survey_max_rot_rad').value:
+            self.get_logger().warn('Survey rotation limit reached; continuing with what was seen.')
+            self._cmd_vel_pub.publish(twist)
+            self._reset_spot_tracker()
             return self._start_leg(State.TRAVEL_TO_EXCAVATION)
         if pose is None:
             return self._cmd_vel_pub.publish(twist)
@@ -1215,6 +1326,7 @@ class MissionStateMachine(Node):
             sv['hold_since'] = None
             if sv['k'] >= len(sv['heads']):
                 self._history.append(['survey', 'done', f'{len(sv["heads"])} headings'])
+                self._reset_spot_tracker()
                 return self._start_leg(State.TRAVEL_TO_EXCAVATION)
 
     def _handle_travel_to_excavation(self):

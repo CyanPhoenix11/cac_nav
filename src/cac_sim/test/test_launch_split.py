@@ -170,7 +170,7 @@ def test_marker_search_matches_mission_localize_step():
     import inspect
     from cac_sim import marker_search, mission_state_machine as msm
     src = inspect.getsource(msm)
-    for name in ('localize_spin_rate', 'localize_timeout_sec'):
+    for name in ('localize_spin_rate', 'localize_timeout_sec', 'localize_max_rot_rad'):
         mission_default = re.search(rf"dp\('{name}', ([0-9.]+)\)", src).group(1)
         search_default = re.search(rf"declare_parameter\('{name}', ([0-9.]+)\)",
                                    inspect.getsource(marker_search)).group(1)

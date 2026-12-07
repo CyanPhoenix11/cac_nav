@@ -789,3 +789,76 @@ def test_marker_fix_resets_the_drift_estimate(node):
     node._rot_since_fix = 20.0
     node._on_loc_status(String(data=json.dumps({'initialized': True, 'fixes': 3})))
     assert node._rot_since_fix == 0.0
+
+
+def test_nav_spot_rotation_limit_escapes_linearly_and_aborts_on_repeat(node):
+    """If Nav2 spins in the same spot without translating, cancel it, force a linear escape
+    (no turn), and fail the leg if it spins in the same spot a second time."""
+    from cac_sim.mission_state_machine import MissionStateMachine as M
+    _leg_world(node)
+    node.pose = (2.0, 0.0, 0.0)
+    M._start_leg(node, State.TRAVEL_TO_EXCAVATION, reverse_first=False)
+    # advance stow -> send -> navigating
+    for _ in range(3):
+        M._run_leg(node, lambda: None)
+    assert node._leg['phase'] == 'navigating' and len(node._nav_client.goals) == 1
+    # Spin in place at (2.0, 0) in 0.5 rad steps until the first spot-rotation trip fires
+    for k in range(1, 20):
+        node.pose = (2.0, 0.0, 0.5 * k)
+        M._run_leg(node, lambda: None)
+        if node._leg['phase'] != 'navigating':
+            break
+    assert any(h[1] == 'spot_rotation_limit' for h in node._history)
+    # Trip 1 must escape linearly (never a turn in place)
+    assert node._leg['phase'] == 'escape' and node._leg['escape']['kind'] == 'drive'
+    # Suppose the rover still ends up back at (2.0, 0) on retry and spins again -> trip 2 fails the leg
+    node._leg['phase'] = 'navigating'
+    node._leg['attempt'] = 2
+    node._nav_result = None
+    for k in range(20, 40):
+        node.pose = (2.0, 0.0, 0.5 * k)
+        M._run_leg(node, lambda: None)
+        if node._state == State.FAILED:
+            break
+    assert node._state == State.FAILED and 'same spot' in node._fail_reason
+
+
+def test_escape_only_turns_once_per_spot(node):
+    """Repeated START_OCCUPIED in the same spot may turn at most once, then must drive out."""
+    from cac_sim.mission_state_machine import MissionStateMachine as M
+    # South-edge keep-out band only at y < -2.35; rover nose corner clipped 1 cm inside
+    _leg_world(node, lethal=[(-0.5, 9.5, -3.0, -2.35)])
+    th = math.radians(20)
+    y_pose = -2.35 + 0.37 * math.cos(th) + 0.02 + 0.66 * math.sin(th) - 0.01
+    pose = (2.0, y_pose, -th)
+    leg = {'name': 'excavation', 'candidates': [EXC_POSE], 'cand': 0}
+    M._start_escape(node, leg, pose)
+    assert leg['escape']['kind'] == 'turn'
+    M._start_escape(node, leg, pose)
+    assert leg['escape']['kind'] == 'drive'
+
+
+def test_scan_skipped_when_spot_already_rotated(node):
+    from cac_sim.mission_state_machine import MissionStateMachine as M
+    _leg_world(node)
+    node.pose = (-0.5, 0.0, 0.0)
+    node._spot_tracker.update(-0.5, 0.0, 0.0)
+    node._spot_tracker.spot_rot_rad = node.get_parameter('mission.max_scan_spot_rotation_rad').value
+    leg = {'name': 'excavation', 'candidates': [EXC_POSE], 'cand': 0}
+    assert not M._start_scan(node, leg)
+
+
+def test_localize_and_survey_stop_after_max_rotation(node):
+    from cac_sim.mission_state_machine import MissionStateMachine as M
+    node._set_state(State.LOCALIZE)
+    node._rot_since_fix = node.get_parameter('localize_max_rot_rad').value
+    M._handle_localize(node)
+    assert node._state == State.FAILED and 'localize_max_rot_rad' in node._fail_reason
+
+    node._set_state(State.LOCALIZE)
+    node.pose = (-3.5, 0.0, 0.0)
+    M._start_survey(node, node.pose)
+    assert node._state == State.SURVEY
+    node._survey['rot'] = node.get_parameter('mission.survey_max_rot_rad').value
+    M._handle_survey(node)
+    assert node._legs[-1] == (State.TRAVEL_TO_EXCAVATION, False)

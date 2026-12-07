@@ -211,14 +211,15 @@ def footprint_max_cost(grid, pose: tuple, fp: Footprint, pad: float = 0.0, step:
 
 def escape_motion(grid, pose: tuple, fp: Footprint, pad: float = 0.02, margin: float = 0.03,
                   max_turn: float = math.radians(60), max_drive: float = 0.25, inscribed: int = 99,
-                  objective: str = 'smallest'):
+                  objective: str = 'smallest', allow_turn: bool = True):
     """Smallest motion that takes the (padded) footprint off every lethal cell.
 
     The lattice planner refuses to plan from a pose whose padded footprint covers
     a lethal cell (START_OCCUPIED), and Nav2's default behaviour tree runs no
     recovery for that code, so a rover that has turned a corner 1-2 cm into the
     virtual wall keep-out band stays stuck. Candidates, in order: turns in place
-    of 5..max_turn deg (the rover stays where it is), then straight drives of
+    of 5..max_turn deg (the rover stays where it is, skipped when allow_turn is False
+    so the rover does not keep turning in the same spot), then straight drives of
     0.05..max_drive m forward, then backward. A candidate is accepted when no
     intermediate pose covers a lethal cell the start pose does not already cover
     (no new contact), the end pose is clear even with `pad + margin`, and the
@@ -246,13 +247,14 @@ def escape_motion(grid, pose: tuple, fp: Footprint, pad: float = 0.02, margin: f
         return not lethal_cells(grid, poses[-1], fp, pad + margin) and centre_free(poses[-1])
 
     cands = []
-    k = 1
-    while math.radians(5 * k) <= max_turn + 1e-9:
-        for sgn in (1, -1):
-            a = sgn * math.radians(5 * k)
-            n = max(2, int(abs(a) / math.radians(2.5)))
-            cands.append((('turn', a), [(x, y, yaw + a * m / n) for m in range(1, n + 1)]))
-        k += 1
+    if allow_turn:
+        k = 1
+        while math.radians(5 * k) <= max_turn + 1e-9:
+            for sgn in (1, -1):
+                a = sgn * math.radians(5 * k)
+                n = max(2, int(abs(a) / math.radians(2.5)))
+                cands.append((('turn', a), [(x, y, yaw + a * m / n) for m in range(1, n + 1)]))
+            k += 1
     for sgn in (1, -1):
         d = 0.05
         while d <= max_drive + 1e-9:
@@ -427,3 +429,40 @@ def scan_due(pose: tuple, last_scan_xy, spacing: float, zone_x: tuple, edge: flo
     if not zone_x[0] + edge <= pose[0] <= zone_x[1] - edge:
         return False
     return last_scan_xy is None or math.hypot(pose[0] - last_scan_xy[0], pose[1] - last_scan_xy[1]) >= spacing
+
+
+class SpotRotationTracker:
+    """Track cumulative |yaw change| while the rover stays within `spot_radius` of an anchor.
+
+    Resets whenever the rover translates farther than `spot_radius`, so rotations in
+    different parts of the arena are independent, while repeated spins or back-and-forth
+    oscillations in the same spot accumulate to prevent digging into the sand.
+    """
+
+    def __init__(self, spot_radius: float = 0.25):
+        self.spot_radius = float(spot_radius)
+        self.anchor_xy = None
+        self.prev_yaw = None
+        self.spot_rot_rad = 0.0
+
+    def reset(self, x: float = None, y: float = None, yaw: float = None):
+        """Reset the accumulated spot rotation (and optionally set a new anchor)."""
+        self.anchor_xy = (x, y) if x is not None and y is not None else None
+        self.prev_yaw = yaw
+        self.spot_rot_rad = 0.0
+
+    def update(self, x: float, y: float, yaw: float) -> tuple:
+        """Update with (x, y, yaw); return (moved_out_of_spot, delta_yaw_rad)."""
+        if self.anchor_xy is None or self.prev_yaw is None:
+            self.anchor_xy = (x, y)
+            self.prev_yaw = yaw
+            self.spot_rot_rad = 0.0
+            return False, 0.0
+        dyaw = abs(angle_diff(yaw, self.prev_yaw))
+        self.spot_rot_rad += dyaw
+        self.prev_yaw = yaw
+        if math.hypot(x - self.anchor_xy[0], y - self.anchor_xy[1]) > self.spot_radius:
+            self.anchor_xy = (x, y)
+            self.spot_rot_rad = 0.0
+            return True, dyaw
+        return False, dyaw

@@ -322,3 +322,27 @@ def test_discharge_correction():
     assert math.isclose(d, -0.4)                                   # back up 0.4 m: drop to the centre
     assert ml.discharge_correction((3.1, 0.0, math.pi), (3.6, 0.0), tgt, size, margin, max_drive=0.3) is None
     assert ml.discharge_correction((3.5, 1.2, math.pi), (4.0, 1.2), tgt, size, margin) is None   # sideways
+
+
+def test_spot_rotation_tracker_accumulates_in_place_and_resets_when_moving():
+    tr = ml.SpotRotationTracker(spot_radius=0.25)
+    assert tr.update(0.0, 0.0, 0.0) == (False, 0.0)
+    # oscillating back and forth in the same spot accumulates |dyaw|
+    moved, dy = tr.update(0.05, 0.0, 1.0)
+    assert not moved and math.isclose(dy, 1.0)
+    moved, _ = tr.update(0.0, 0.05, -1.0)
+    assert not moved and math.isclose(tr.spot_rot_rad, 3.0)
+    moved, _ = tr.update(0.10, -0.05, 0.0)
+    assert not moved and math.isclose(tr.spot_rot_rad, 4.0)
+    # translating past spot_radius resets the counter
+    moved, _ = tr.update(0.30, 0.0, 0.5)
+    assert moved and tr.spot_rot_rad == 0.0
+    assert tr.anchor_xy == (0.30, 0.0)
+
+
+def test_escape_motion_disallows_turn_when_allow_turn_false():
+    g = _boundary_grid()
+    pose = (0.0, 2.35 - 0.37 - 0.02 - 0.66 * math.sin(math.radians(20)) + 0.03, math.radians(20))
+    assert ml.escape_motion(g, pose, FP, pad=0.02, allow_turn=True)[0] == 'turn'
+    m = ml.escape_motion(g, pose, FP, pad=0.02, allow_turn=False)
+    assert m is not None and m[0] == 'drive'

@@ -55,7 +55,9 @@ controller_server:
     progress_checker:
       plugin: "nav2_controller::SimpleProgressChecker"
       required_movement_radius: 0.25
-      movement_time_allowance: 20.0
+      # 12.0 s allows a 180 deg in-place turn at 0.35 rad/s (~9.4 s) without
+      # letting the controller spin > 1 full turn in the same sand spot.
+      movement_time_allowance: 12.0
 
     # Tighter than the mission's arrival check (0.30 m / 0.60 rad) so a goal
     # Nav2 accepts is also one the mission accepts.
